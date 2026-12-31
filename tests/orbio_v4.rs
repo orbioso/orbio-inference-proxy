@@ -272,7 +272,7 @@ async fn engine_with_ids(ids: [&'static str; 3]) -> String {
 }
 
 /// Opens every frame of a v4 chat stream. Returns, per event frame, the
-/// outer `id` and the sealed payload, and the end frame's outer `id`.
+/// outer frame and the sealed payload, and the end frame's outer frame.
 fn open_stream(
     client: &Client,
     secret: &[u8; 32],
@@ -303,14 +303,88 @@ fn open_stream(
         };
         if frame.get("encrypted_event").is_some() {
             let payload = open(&frame["encrypted_event"], FrameKind::StreamEvent, false);
-            events.push((frame["id"].clone(), payload));
+            events.push((frame.clone(), payload));
         } else {
             let end = open(&frame["encrypted_end"], FrameKind::StreamEnd, true);
             assert_eq!(end["chunk_count"], seq);
-            end_id = Some(frame["id"].clone());
+            end_id = Some(frame.clone());
         }
     }
     (events, end_id.expect("an end frame"))
+}
+
+/// An engine that streams as SGLang does (nightly e96e9675, the box's): a
+/// role chunk and a finish chunk with `"usage": null`, running usage on each
+/// content delta only when `stream_options.continuous_usage_stats` is set,
+/// and a usage-only chunk at the end only when `include_usage` is. With
+/// `--enable-cache-report` (on the box) usage carries `cached_tokens`.
+/// Records the bodies it is sent.
+async fn sglang_like_engine() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_ref = seen.clone();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let seen = seen_ref.clone();
+            async move {
+                let options = body["stream_options"].clone();
+                seen.lock().await.push(body);
+                let continuous = options["continuous_usage_stats"] == true;
+                let include = options["include_usage"] == true;
+                let usage = |completion: u64| {
+                    json!({"prompt_tokens": 12, "completion_tokens": completion,
+                        "total_tokens": 12 + completion,
+                        "prompt_tokens_details": {"cached_tokens": 8}})
+                };
+                let running = |completion| {
+                    if continuous {
+                        usage(completion)
+                    } else {
+                        Value::Null
+                    }
+                };
+                let chunk = |delta: Value, finish: Value, usage: Value| {
+                    json!({"id": "chatcmpl-sg", "object": "chat.completion.chunk", "created": 1,
+                        "model": MODEL, "choices": [{"index": 0, "delta": delta,
+                        "logprobs": null, "finish_reason": finish}], "usage": usage})
+                };
+                let mut chunks = vec![
+                    chunk(
+                        json!({"role": "assistant", "content": ""}),
+                        Value::Null,
+                        Value::Null,
+                    ),
+                    chunk(json!({"content": "Hel"}), Value::Null, running(1)),
+                    chunk(json!({"content": "lo"}), Value::Null, running(2)),
+                    chunk(json!({}), json!("stop"), Value::Null),
+                ];
+                if include {
+                    chunks.push(
+                        json!({"id": "chatcmpl-sg", "object": "chat.completion.chunk",
+                        "created": 1, "model": MODEL, "choices": [], "usage": usage(2)}),
+                    );
+                }
+                let mut sse = String::new();
+                for chunk in chunks {
+                    sse.push_str(&format!("data: {chunk}\n\n"));
+                }
+                sse.push_str("data: [DONE]\n\n");
+                (
+                    StatusCode::OK,
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    sse,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{addr}"), seen)
 }
 
 fn sse_events(body: &[u8]) -> (Vec<Value>, bool) {
@@ -495,11 +569,11 @@ async fn v4_receipts_are_provider_tee_under_the_id_inside_the_sealed_answer() {
     assert_eq!(status, StatusCode::OK);
     let (events, end_id) = open_stream(&client, &secret, &nonce, &response);
     assert_eq!(events.len(), 3);
-    for (outer_id, payload) in &events {
+    for (outer, payload) in &events {
         assert_eq!(payload["id"], ID);
-        assert_eq!(*outer_id, ID);
+        assert_eq!(outer["id"], ID);
     }
-    assert_eq!(end_id, ID);
+    assert_eq!(end_id["id"], ID);
     assert_eq!(
         signed_text(&app, ID).await,
         format!("{MODEL}:{request_hash}:{}", sha256_hex(&response))
@@ -526,17 +600,82 @@ async fn v4_stream_receipt_is_under_the_first_id_the_engine_assigns() {
     let (status, response) = send(&app, client.request(body, Some("64"))).await;
     assert_eq!(status, StatusCode::OK);
     let (events, end_id) = open_stream(&client, &secret, &nonce, &response);
-    assert!(events[0].0.is_null());
+    assert!(events[0].0.get("id").is_none());
     assert!(events[0].1.get("id").is_none());
-    for (outer_id, payload) in &events[1..] {
+    for (outer, payload) in &events[1..] {
         assert_eq!(payload["id"], "chatcmpl-late");
-        assert_eq!(*outer_id, "chatcmpl-late");
+        assert_eq!(outer["id"], "chatcmpl-late");
     }
-    assert_eq!(end_id, "chatcmpl-late");
+    assert_eq!(end_id["id"], "chatcmpl-late");
     assert_eq!(
         signed_text(&app, "chatcmpl-late").await,
         format!("{MODEL}:{request_hash}:{}", sha256_hex(&response))
     );
+}
+
+#[tokio::test]
+async fn v4_stream_with_include_usage_header_forces_running_usage_into_the_outer_frames() {
+    let (url, seen) = sglang_like_engine().await;
+    let app = app(&url, true);
+    let client = Client::new(51);
+    let nonce = [0xB1; 16];
+    // The sealed request asks for no usage; the gateway's header wins, after
+    // decryption, because only the proxy can see the inner request.
+    let inner = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true,
+        "stream_options": {"include_usage": false}
+    });
+    let (body, secret) = client.seal(&inner, true, nonce);
+    let request_hash = sha256_hex(&body);
+    let mut request = client.request(body, Some("64"));
+    request
+        .headers_mut()
+        .insert("x-nearai-include-usage", HeaderValue::from_static("true"));
+    let (status, response) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        seen.lock().await[0]["stream_options"],
+        json!({"include_usage": true, "continuous_usage_stats": true})
+    );
+
+    let (events, end) = open_stream(&client, &secret, &nonce, &response);
+    let stated: Vec<Value> = events
+        .iter()
+        .map(|(outer, _)| outer.get("usage").cloned().unwrap_or(Value::Null))
+        .collect();
+    let usage = |completion: u64| {
+        json!({"prompt_tokens": 12, "completion_tokens": completion,
+            "total_tokens": 12 + completion, "prompt_tokens_details": {"cached_tokens": 8}})
+    };
+    // What SGLang's chunks carry, in the clear: running usage on every
+    // content delta and the final usage chunk; none on its role chunk or its
+    // finish chunk, which SGLang sends without usage.
+    assert_eq!(
+        stated,
+        vec![Value::Null, usage(1), usage(2), Value::Null, usage(2)]
+    );
+    assert_eq!(events[1].1["choices"][0]["delta"]["content"], "Hel");
+    assert_eq!(events[3].1["choices"][0]["finish_reason"], "stop");
+    assert!(end.get("usage").is_none());
+    assert_eq!(
+        signed_text(&app, "chatcmpl-sg").await,
+        format!("{MODEL}:{request_hash}:{}", sha256_hex(&response))
+    );
+
+    // Without the header nothing is forced: the sealed request's own
+    // stream_options reach the engine as sent, and no event states usage.
+    let nonce = [0xB2; 16];
+    let (body, secret) = client.seal(&inner, true, nonce);
+    let (status, response) = send(&app, client.request(body, Some("64"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        seen.lock().await[1]["stream_options"],
+        json!({"include_usage": false})
+    );
+    let (events, _) = open_stream(&client, &secret, &nonce, &response);
+    assert!(events.iter().all(|(outer, _)| outer.get("usage").is_none()));
 }
 
 #[tokio::test]
