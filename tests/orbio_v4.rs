@@ -191,6 +191,10 @@ async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
     (status, body)
 }
 
+/// The receipt for `id`, checked as the TS client's `verifyNearSignature`
+/// checks it: `signature_kind` is `provider_tee`, `signing_algo` is
+/// `ed25519`, `signing_address` is the model key in hex, the signature is
+/// 128 hex characters and verifies. Returns the signed text.
 async fn signed_text(app: &Router, id: &str) -> String {
     let (status, body) = send(
         app,
@@ -203,10 +207,17 @@ async fn signed_text(app: &Router, id: &str) -> String {
             .unwrap(),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "no receipt under {id}");
     let receipt: Value = serde_json::from_slice(&body).unwrap();
     let pair = common::test_signing_pair();
-    assert_eq!(receipt["signing_address"], pair.ed25519.signing_address);
+    assert_eq!(receipt["signature_kind"], "provider_tee");
+    assert_eq!(receipt["signing_algo"], "ed25519");
+    assert_eq!(receipt["signing_address"], pair.ed25519.signing_public_key);
+    let signature_hex = receipt["signature"].as_str().unwrap();
+    assert_eq!(signature_hex.len(), 128);
+    assert!(signature_hex
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     let key = ed25519_dalek::VerifyingKey::from_bytes(
         pair.ed25519
             .signing_address_bytes
@@ -222,6 +233,84 @@ async fn signed_text(app: &Router, id: &str) -> String {
     let text = receipt["text"].as_str().unwrap().to_owned();
     key.verify_strict(text.as_bytes(), &signature).unwrap();
     text
+}
+
+/// An engine that streams three chunks (two of content, one of usage) with
+/// the given ids, then `[DONE]`.
+async fn engine_with_ids(ids: [&'static str; 3]) -> String {
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(_body): Json<Value>| async move {
+            let chunks = [
+                json!({"id": ids[0], "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}, "finish_reason": null}]}),
+                json!({"id": ids[1], "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+                    "choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}]}),
+                json!({"id": ids[2], "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+                    "choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}}),
+            ];
+            let mut sse = String::new();
+            for chunk in chunks {
+                sse.push_str(&format!("data: {chunk}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            (
+                StatusCode::OK,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                )],
+                sse,
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// Opens every frame of a v4 chat stream. Returns, per event frame, the
+/// outer `id` and the sealed payload, and the end frame's outer `id`.
+fn open_stream(
+    client: &Client,
+    secret: &[u8; 32],
+    nonce: &[u8; 16],
+    body: &[u8],
+) -> (Vec<(Value, Value)>, Value) {
+    let (frames, done) = sse_events(body);
+    assert!(done);
+    let mut events = Vec::new();
+    let mut end_id = None;
+    for frame in frames {
+        let seq = events.len() as u64;
+        let open = |cipher: &Value, kind, last| {
+            decrypt_response_payload_for_client(
+                cipher.as_str().unwrap(),
+                EncryptionAlgo::Ed25519,
+                secret,
+                &client.public(),
+                nonce,
+                Endpoint::ChatCompletions,
+                true,
+                kind,
+                seq,
+                last,
+            )
+            .unwrap()
+            .0
+        };
+        if frame.get("encrypted_event").is_some() {
+            let payload = open(&frame["encrypted_event"], FrameKind::StreamEvent, false);
+            events.push((frame["id"].clone(), payload));
+        } else {
+            let end = open(&frame["encrypted_end"], FrameKind::StreamEnd, true);
+            assert_eq!(end["chunk_count"], seq);
+            end_id = Some(frame["id"].clone());
+        }
+    }
+    (events, end_id.expect("an end frame"))
 }
 
 fn sse_events(body: &[u8]) -> (Vec<Value>, bool) {
@@ -354,6 +443,98 @@ async fn v4_stream_with_the_header_ends_with_a_verified_end_frame_and_signature(
 
     assert_eq!(
         signed_text(&app, "chatcmpl-orbio").await,
+        format!("{MODEL}:{request_hash}:{}", sha256_hex(&response))
+    );
+}
+
+#[tokio::test]
+async fn v4_receipts_are_provider_tee_under_the_id_inside_the_sealed_answer() {
+    // The browser takes the receipt id from the authenticated payload and
+    // the gateway, which cannot open it, from the outer frame: both must
+    // name the receipt the proxy stored.
+    const ID: &str = "chatcmpl-engine-7f3a";
+    let app = app(&engine_with_ids([ID, ID, ID]).await, true);
+    let client = Client::new(49);
+    let inner = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+
+    // Buffered.
+    let nonce = [0xA1; 16];
+    let (body, secret) = client.seal(&inner, false, nonce);
+    let request_hash = sha256_hex(&body);
+    let (status, response) = send(&app, client.request(body, Some("64"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let outer: Value = serde_json::from_slice(&response).unwrap();
+    let (answer, _) = decrypt_response_payload_for_client(
+        outer["encrypted_response"].as_str().unwrap(),
+        EncryptionAlgo::Ed25519,
+        &secret,
+        &client.public(),
+        &nonce,
+        Endpoint::ChatCompletions,
+        false,
+        FrameKind::Response,
+        0,
+        true,
+    )
+    .unwrap();
+    assert_eq!(answer["id"], ID);
+    assert_eq!(outer["id"], ID);
+    assert_eq!(
+        signed_text(&app, ID).await,
+        format!("{MODEL}:{request_hash}:{}", sha256_hex(&response))
+    );
+
+    // Streamed: every event carries the same id, sealed and outer, and the
+    // receipt under it covers the exact SSE bytes.
+    let nonce = [0xA2; 16];
+    let mut streamed = inner.clone();
+    streamed["stream"] = json!(true);
+    let (body, secret) = client.seal(&streamed, true, nonce);
+    let request_hash = sha256_hex(&body);
+    let (status, response) = send(&app, client.request(body, Some("64"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (events, end_id) = open_stream(&client, &secret, &nonce, &response);
+    assert_eq!(events.len(), 3);
+    for (outer_id, payload) in &events {
+        assert_eq!(payload["id"], ID);
+        assert_eq!(*outer_id, ID);
+    }
+    assert_eq!(end_id, ID);
+    assert_eq!(
+        signed_text(&app, ID).await,
+        format!("{MODEL}:{request_hash}:{}", sha256_hex(&response))
+    );
+}
+
+#[tokio::test]
+async fn v4_stream_receipt_is_under_the_first_id_the_engine_assigns() {
+    // Upstream drops a blank id from the frame and the sealed payload alike,
+    // so a client takes the first event that carries one.
+    let app = app(
+        &engine_with_ids(["", "chatcmpl-late", "chatcmpl-late"]).await,
+        true,
+    );
+    let client = Client::new(50);
+    let nonce = [0xA3; 16];
+    let inner = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true
+    });
+    let (body, secret) = client.seal(&inner, true, nonce);
+    let request_hash = sha256_hex(&body);
+    let (status, response) = send(&app, client.request(body, Some("64"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (events, end_id) = open_stream(&client, &secret, &nonce, &response);
+    assert!(events[0].0.is_null());
+    assert!(events[0].1.get("id").is_none());
+    for (outer_id, payload) in &events[1..] {
+        assert_eq!(payload["id"], "chatcmpl-late");
+        assert_eq!(*outer_id, "chatcmpl-late");
+    }
+    assert_eq!(end_id, "chatcmpl-late");
+    assert_eq!(
+        signed_text(&app, "chatcmpl-late").await,
         format!("{MODEL}:{request_hash}:{}", sha256_hex(&response))
     );
 }
