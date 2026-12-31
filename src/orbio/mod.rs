@@ -8,6 +8,8 @@
 //!   and `max_tokens` from it.
 //! - [`ensure_chat_inference_id`]: every chat completion carries an
 //!   `inference-id` header.
+//! - [`refuse_client_request_ids`]: an E2EE chat or text completion that
+//!   names its own engine request id is refused.
 //!
 //! Settings are read once at startup ([`Settings::from_env`]) into
 //! `Config::orbio`.
@@ -16,6 +18,9 @@ pub mod cache_salt;
 pub mod output_guard;
 
 use axum::response::Response;
+use serde_json::Value;
+
+use crate::error::AppError;
 
 /// Orbio's switches, read at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +54,35 @@ impl Settings {
     }
 }
 
+/// Body fields an engine takes as the request's id: SGLang's `rid` and
+/// vLLM's `request_id`, the fields upstream's `strip_client_request_ids`
+/// removes. SGLang answers under the `rid` it is given (the OpenAI wire's
+/// response id is the rid), and the receipt is stored under the response id.
+pub const CLIENT_REQUEST_ID_FIELDS: &[&str] = &["rid", "request_id"];
+
+/// After decryption, before dispatch: refuse an E2EE (any version) chat or
+/// text completion that carries a request id field, whatever its value.
+/// Upstream strips these fields from every request so the engine assigns its
+/// own id; refusing an encrypted one also tells its sender, since an honest
+/// client never sends one. The message names the field, never the value, and
+/// a v4 route reduces it to the generic refusal.
+pub fn refuse_client_request_ids(request: &Value, encrypted: bool) -> Result<(), AppError> {
+    let Some(body) = request.as_object().filter(|_| encrypted) else {
+        return Ok(());
+    };
+    match CLIENT_REQUEST_ID_FIELDS
+        .iter()
+        .find(|field| body.contains_key(**field))
+    {
+        Some(field) => Err(AppError::InvalidParam {
+            param: (*field).to_string(),
+            message: "The engine assigns the request id; an E2EE request cannot set one"
+                .to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// On when the variable is unset or blank; otherwise `1`, `true` or `yes`
 /// (any case) is on and anything else is off.
 fn env_flag_default_on(name: &str) -> bool {
@@ -76,6 +110,28 @@ pub fn ensure_chat_inference_id(mut response: Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_requests_naming_a_request_id_are_refused() {
+        for field in CLIENT_REQUEST_ID_FIELDS {
+            for value in [
+                serde_json::json!("x"),
+                Value::Null,
+                serde_json::json!(["a"]),
+            ] {
+                let mut body = serde_json::json!({"model": "m", "messages": []});
+                body[*field] = value;
+                let err = refuse_client_request_ids(&body, true).unwrap_err();
+                assert!(
+                    matches!(err, AppError::InvalidParam { ref param, .. } if param == field),
+                    "{field}"
+                );
+                assert!(refuse_client_request_ids(&body, false).is_ok());
+            }
+        }
+        let body = serde_json::json!({"model": "m", "messages": [], "id": "x"});
+        assert!(refuse_client_request_ids(&body, true).is_ok());
+    }
 
     #[test]
     fn defaults_are_on() {

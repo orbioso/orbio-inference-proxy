@@ -870,6 +870,136 @@ async fn v4_wrong_model_pub_key_is_421_and_the_guard_can_be_switched_off() {
 }
 
 #[tokio::test]
+async fn v4_requests_naming_an_engine_request_id_are_refused_before_dispatch() {
+    let (url, seen) = backend().await;
+    let client = Client::new(52);
+    let chat = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+    let text = json!({"model": MODEL, "prompt": "hi"});
+    let routes = [
+        ("/v1/chat/completions", Endpoint::ChatCompletions, &chat),
+        ("/v1/completions", Endpoint::Completions, &text),
+    ];
+    let mut n = 0u8;
+    // With the output guard on and off: the refusal is not part of it.
+    for guard in [true, false] {
+        let app = app(&url, guard);
+        for (uri, endpoint, base) in routes {
+            for field in ["rid", "request_id"] {
+                for stream in [false, true] {
+                    let mut inner = base.clone();
+                    inner[field] = json!("chatcmpl-someone-else");
+                    inner["stream"] = json!(stream);
+                    n += 1;
+                    let (body, _) = client.seal_for(endpoint, &inner, stream, [n; 16]);
+                    let (status, response) =
+                        send(&app, client.request_to(uri, body, Some("64"))).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {field} {stream}");
+                    let error: Value = serde_json::from_slice(&response).unwrap();
+                    assert_eq!(error["error"]["message"], "Invalid encrypted request");
+                }
+            }
+        }
+        assert!(seen.lock().await.is_empty());
+
+        // The same requests without the field are served, and the engine
+        // assigns the id the receipt is stored under.
+        for (uri, endpoint, base) in routes {
+            n += 1;
+            let (body, _) = client.seal_for(endpoint, base, false, [n; 16]);
+            let (status, response) = send(&app, client.request_to(uri, body, Some("64"))).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+        for forwarded in seen.lock().await.drain(..) {
+            assert!(forwarded.get("rid").is_none() && forwarded.get("request_id").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn v3_requests_naming_an_engine_request_id_are_refused_and_plaintext_ones_stripped() {
+    let (url, seen) = backend().await;
+    let app = app(&url, true);
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/e2ee-v3.json")).unwrap();
+    let vector = fixture["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["signing_algo"] == "ed25519")
+        .unwrap()
+        .clone();
+    let server = common::test_signing_pair();
+    let v3 = |extra: Option<&str>| {
+        let mut body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": vector["ciphertext"]}],
+        });
+        if let Some(field) = extra {
+            body[field] = json!("chatcmpl-someone-else");
+        }
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", "Bearer test-token")
+            .header("content-type", "application/json")
+            .header("x-signing-algo", "ed25519")
+            .header("x-client-pub-key", vector["reply_public"].as_str().unwrap())
+            .header("x-model-pub-key", &server.ed25519.signing_public_key)
+            .header("x-encryption-version", "3")
+            .header("x-encrypt-all-fields", "true")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+    for field in ["rid", "request_id"] {
+        let (status, response) = send(&app, v3(Some(field))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+        let error: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(error["error"]["param"], field);
+        assert!(!String::from_utf8_lossy(&response).contains("someone-else"));
+    }
+    assert!(seen.lock().await.is_empty());
+
+    // The refusals released the replay nonce: the same ciphertext without
+    // the field is served.
+    let (status, response) = send(&app, v3(None)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let forwarded = seen.lock().await[0].clone();
+    assert_eq!(forwarded["messages"][0]["content"], vector["plaintext"]);
+
+    // Plaintext (zero retention) is not refused: upstream strips the field,
+    // so the engine still assigns its own id.
+    let plaintext = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "rid": "chatcmpl-someone-else",
+        "request_id": "chatcmpl-someone-else"
+    });
+    let (status, _) = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", "Bearer test-token")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&plaintext).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let forwarded = seen.lock().await[1].clone();
+    assert!(forwarded.get("rid").is_none() && forwarded.get("request_id").is_none());
+}
+
+#[tokio::test]
 async fn plaintext_and_v3_requests_do_not_need_the_header() {
     let (url, seen) = backend().await;
     let app = app(&url, true);

@@ -161,6 +161,8 @@ async fn chat_completions_post_decrypt(
         is_v4,
         state.config.orbio.v4_output_guard,
     )?;
+    // Orbio: an encrypted request never names its engine request id.
+    crate::orbio::refuse_client_request_ids(&request_json, active_enc.is_some())?;
 
     // Strip client-supplied engine request id fields after hashing the wire body
     // and decrypting v4 envelopes so the backend always assigns its own id.
