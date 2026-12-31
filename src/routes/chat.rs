@@ -60,6 +60,12 @@ pub async fn chat_completions(
     if let (Some(ctx), None) = (enc_ctx.as_ref(), ephemeral_signer.as_ref()) {
         encryption::require_model_pub_key(&headers, ctx, &state.signing)?;
     }
+    // Orbio: a v4 request names the output bound the gateway held for.
+    crate::orbio::output_guard::check_header(
+        &headers,
+        enc_ctx.as_ref(),
+        state.config.orbio.v4_output_guard,
+    )?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
     // Always hash the exact wire bytes received by this proxy.
@@ -146,6 +152,15 @@ async fn chat_completions_post_decrypt(
     let is_v4 = active_enc
         .as_ref()
         .is_some_and(encryption::ActiveEncryption::is_v4);
+
+    // Orbio: bound a v4 request's output by `X-Orbio-Max-Tokens` before
+    // anything is dispatched.
+    crate::orbio::output_guard::apply(
+        &mut request_json,
+        &headers,
+        is_v4,
+        state.config.orbio.v4_output_guard,
+    )?;
 
     // Strip client-supplied engine request id fields after hashing the wire body
     // and decrypting v4 envelopes so the backend always assigns its own id.

@@ -3,6 +3,9 @@
 //!
 //! - [`cache_salt`]: the sealed engine `cache_salt` for E2EE v1-v3 (the
 //!   gateway's `cache_salt` + `cache_salt_mac`).
+//! - [`output_guard`]: on E2EE v4 chat completions, `X-Orbio-Max-Tokens`
+//!   bounds the output the gateway holds balance for, because v4 hides `n`
+//!   and `max_tokens` from it.
 //! - [`ensure_chat_inference_id`]: every chat completion carries an
 //!   `inference-id` header.
 //!
@@ -10,6 +13,7 @@
 //! `Config::orbio`.
 
 pub mod cache_salt;
+pub mod output_guard;
 
 use axum::response::Response;
 
@@ -21,6 +25,9 @@ pub struct Settings {
     /// is still passed through the enclave derivation. Set `0` to drop those
     /// salts. See `docs/cache-salt.md`.
     pub allow_plaintext_cache_salt: bool,
+    /// Enforce [`output_guard`] on E2EE v4 chat completions
+    /// (`ORBIO_V4_OUTPUT_GUARD`, default on; `0` turns it off).
+    pub v4_output_guard: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +35,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             allow_plaintext_cache_salt: true,
+            v4_output_guard: true,
         }
     }
 }
@@ -36,6 +44,7 @@ impl Settings {
     pub fn from_env() -> Self {
         Self {
             allow_plaintext_cache_salt: env_flag_default_on("ALLOW_PLAINTEXT_CACHE_SALT"),
+            v4_output_guard: env_flag_default_on("ORBIO_V4_OUTPUT_GUARD"),
         }
     }
 }
@@ -72,6 +81,7 @@ mod tests {
     fn defaults_are_on() {
         let settings = Settings::default();
         assert!(settings.allow_plaintext_cache_salt);
+        assert!(settings.v4_output_guard);
     }
 
     #[test]

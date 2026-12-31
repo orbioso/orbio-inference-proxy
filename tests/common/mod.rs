@@ -20,6 +20,10 @@ pub(crate) struct TestAppOptions {
     pub(crate) attestation_cache: Option<Arc<vllm_proxy_rs::attestation::AttestationCache>>,
     pub(crate) web_context_search_url: Option<String>,
     pub(crate) web_context_search_api_key: Option<String>,
+    /// Orbio's switches. Unset: the production defaults with the v4 output
+    /// guard off, so upstream's v4 tests run as NEAR's protocol is written
+    /// (`tests/orbio_v4.rs` covers the guard).
+    pub(crate) orbio: Option<orbio::Settings>,
 }
 
 pub(crate) fn test_signing_pair() -> signing::SigningPair {
@@ -129,7 +133,10 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         dstack_socket_path: options
             .dstack_socket_path
             .unwrap_or_else(|| "/var/run/dstack.sock".to_string()),
-        orbio: Default::default(),
+        orbio: options.orbio.unwrap_or(orbio::Settings {
+            v4_output_guard: false,
+            ..Default::default()
+        }),
         gpu_evidence_delegate_url: None,
         gpu_evidence_delegate_timeout_secs: 30,
         web_context_search_api_key: options.web_context_search_api_key,

@@ -598,7 +598,8 @@ pub struct Config {
     /// `/v1/models` still passes). Default: `/var/run/dstack.sock`.
     pub dstack_socket_path: String,
 
-    /// Orbio's switches (`src/orbio/`): the sealed v1-v3 cache salt.
+    /// Orbio's switches (`src/orbio/`): the sealed v1-v3 cache salt and the
+    /// v4 output guard.
     pub orbio: crate::orbio::Settings,
 
     // Agent loop (server-side web_context_search tool)
