@@ -1,5 +1,5 @@
-//! Orbio v4 output guard: bounds an E2EE v4 chat completion's output by the
-//! `X-Orbio-Max-Tokens` header the gateway held balance for.
+//! Orbio v4 output guard: bounds an E2EE v4 chat or text completion's output
+//! by the `X-Orbio-Max-Tokens` header the gateway held balance for.
 //!
 //! Under v4 the whole request is one sealed frame, so the gateway cannot read
 //! `n` or `max_tokens` to bound its hold. It sends the bound in the clear
@@ -10,11 +10,14 @@
 //! - [`apply`], on the decrypted inner JSON and before anything is
 //!   dispatched: `n` and `best_of` are absent, `null` or `1`;
 //!   `max_completion_tokens` and `max_tokens`, when present, are positive
-//!   integers no larger than the header; and `max_tokens` is set when it is
+//!   integers no larger than the header; `max_tokens` is set when it is
 //!   absent (to `max_completion_tokens` when that is present, else to the
-//!   header value), so whichever field the engine reads is bounded.
+//!   header value), so whichever field the engine reads is bounded; and a
+//!   `web_context_search` tool is refused, because its loop runs more than
+//!   one generation and each would be bounded on its own.
 //!
-//! Only v4 chat completions are guarded. v1-v3 requests keep their visible
+//! Only v4 requests are guarded, on `/v1/chat/completions` and
+//! `/v1/completions`. v1-v3 requests keep their visible
 //! fields and plaintext (zero retention) requests are not touched. On by
 //! default (`ORBIO_V4_OUTPUT_GUARD=0` turns it off). Error messages never echo
 //! the caller's values; after decryption the route also reduces them to
@@ -36,7 +39,7 @@ const MAX_HEADER_DIGITS: usize = 10;
 fn header_error() -> AppError {
     AppError::InvalidParam {
         param: "X-Orbio-Max-Tokens".to_string(),
-        message: "X-Orbio-Max-Tokens must be one positive integer on an E2EE v4 chat request"
+        message: "X-Orbio-Max-Tokens must be one positive integer on an E2EE v4 request"
             .to_string(),
     }
 }
@@ -85,7 +88,7 @@ pub fn check_header(
 }
 
 /// After decryption, before dispatch: bound the inner request of a guarded
-/// v4 chat completion. A request the guard does not apply to is untouched.
+/// v4 completion. A request the guard does not apply to is untouched.
 pub fn apply(
     request: &mut Value,
     headers: &HeaderMap,
@@ -97,7 +100,7 @@ pub fn apply(
     }
     let limit = header_limit(headers)?;
     let body = request
-        .as_object_mut()
+        .as_object()
         .ok_or_else(|| AppError::BadRequest("Request body must be a JSON object".to_string()))?;
 
     for field in ["n", "best_of"] {
@@ -107,11 +110,21 @@ pub fn apply(
             Some(_) => {
                 return Err(param_error(
                     field,
-                    "Only one choice is supported on an E2EE v4 chat request",
+                    "Only one choice is supported on an E2EE v4 request",
                 ))
             }
         }
     }
+
+    if crate::agent_loop::is_web_context_search_request(request) {
+        return Err(param_error(
+            "tools",
+            "web_context_search is not supported on an E2EE v4 request",
+        ));
+    }
+    let body = request
+        .as_object_mut()
+        .ok_or_else(|| AppError::BadRequest("Request body must be a JSON object".to_string()))?;
 
     let bound = |field: &str| -> Result<Option<u64>, AppError> {
         match body.get(field) {
@@ -301,6 +314,33 @@ mod tests {
             ok[field] = json!(1);
             assert!(guarded_body(ok, "64").is_ok());
         }
+    }
+
+    #[test]
+    fn web_context_search_is_refused_because_it_runs_more_than_one_generation() {
+        let err = guarded_body(
+            json!({"tools": [{"type": "web_context_search"}], "stream": true}),
+            "64",
+        )
+        .unwrap_err();
+        assert_eq!(param(err), "tools");
+        // An ordinary function tool is fine.
+        let body = guarded_body(
+            json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
+            "64",
+        )
+        .unwrap();
+        assert_eq!(body["max_tokens"], 64);
+    }
+
+    #[test]
+    fn a_text_completion_is_bounded_the_same_way() {
+        let body = guarded_body(json!({"model": "m", "prompt": "hi"}), "32").unwrap();
+        assert_eq!(body["max_tokens"], 32);
+        let err = guarded_body(json!({"prompt": "hi", "best_of": 4}), "32").unwrap_err();
+        assert_eq!(param(err), "best_of");
+        let err = guarded_body(json!({"prompt": "hi", "max_tokens": 33}), "32").unwrap_err();
+        assert_eq!(param(err), "max_tokens");
     }
 
     #[test]

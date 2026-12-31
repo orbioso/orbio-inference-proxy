@@ -38,6 +38,12 @@ pub async fn completions(
         enc_ctx.as_ref(),
         state.ephemeral_signers.as_ref(),
     )?;
+    // Orbio: see the chat route.
+    crate::orbio::output_guard::check_header(
+        &headers,
+        enc_ctx.as_ref(),
+        state.config.orbio.v4_output_guard,
+    )?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
     let original_request_hash = Some(resolve_request_hash_for_signing(
@@ -114,6 +120,14 @@ async fn completions_post_decrypt(
     let is_v4 = active_enc
         .as_ref()
         .is_some_and(encryption::ActiveEncryption::is_v4);
+
+    // Orbio: see the chat route.
+    crate::orbio::output_guard::apply(
+        &mut request_json,
+        &headers,
+        is_v4,
+        state.config.orbio.v4_output_guard,
+    )?;
 
     // Strip client-supplied engine request id fields after hashing and decrypting.
     proxy::strip_client_request_ids(&mut request_json);

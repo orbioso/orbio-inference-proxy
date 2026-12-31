@@ -3,7 +3,7 @@
 //!
 //! - [`cache_salt`]: the sealed engine `cache_salt` for E2EE v1-v3 (the
 //!   gateway's `cache_salt` + `cache_salt_mac`).
-//! - [`output_guard`]: on E2EE v4 chat completions, `X-Orbio-Max-Tokens`
+//! - [`output_guard`]: on E2EE v4 completions, `X-Orbio-Max-Tokens`
 //!   bounds the output the gateway holds balance for, because v4 hides `n`
 //!   and `max_tokens` from it.
 //! - [`ensure_chat_inference_id`]: every chat completion carries an
@@ -25,7 +25,7 @@ pub struct Settings {
     /// is still passed through the enclave derivation. Set `0` to drop those
     /// salts. See `docs/cache-salt.md`.
     pub allow_plaintext_cache_salt: bool,
-    /// Enforce [`output_guard`] on E2EE v4 chat completions
+    /// Enforce [`output_guard`] on E2EE v4 chat and text completions
     /// (`ORBIO_V4_OUTPUT_GUARD`, default on; `0` turns it off).
     pub v4_output_guard: bool,
 }

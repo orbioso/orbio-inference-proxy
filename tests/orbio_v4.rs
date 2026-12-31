@@ -42,7 +42,31 @@ fn now() -> u64 {
 async fn backend() -> (String, Arc<Mutex<Vec<Value>>>) {
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let seen_ref = seen.clone();
-    let router = Router::new().route(
+    let seen_text = seen.clone();
+    let router = Router::new()
+        .route(
+            "/v1/completions",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_text.clone();
+                async move {
+                    seen.lock().await.push(body);
+                    let sse = concat!(
+                        "data: {\"id\":\"cmpl-orbio\",\"object\":\"text_completion\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"text\":\"Hello\",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (
+                        StatusCode::OK,
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        )],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
         "/v1/chat/completions",
         post(move |Json(body): Json<Value>| {
             let seen = seen_ref.clone();
@@ -72,16 +96,17 @@ async fn backend() -> (String, Arc<Mutex<Vec<Value>>>) {
 }
 
 fn app(url: &str, guard: bool) -> Router {
-    common::build_test_app(
-        url,
-        common::TestAppOptions {
-            orbio: Some(vllm_proxy_rs::orbio::Settings {
-                v4_output_guard: guard,
-                ..Default::default()
-            }),
+    common::build_test_app(url, options(guard))
+}
+
+fn options(guard: bool) -> common::TestAppOptions {
+    common::TestAppOptions {
+        orbio: Some(vllm_proxy_rs::orbio::Settings {
+            v4_output_guard: guard,
             ..Default::default()
-        },
-    )
+        }),
+        ..Default::default()
+    }
 }
 
 struct Client {
@@ -102,11 +127,21 @@ impl Client {
         hex::decode(&self.key.signing_public_key).unwrap()
     }
 
-    /// The outer v4 body and the request's shared secret.
+    /// The outer v4 chat body and the request's shared secret.
     fn seal(&self, inner: &Value, stream: bool, nonce: [u8; 16]) -> (Vec<u8>, [u8; 32]) {
+        self.seal_for(Endpoint::ChatCompletions, inner, stream, nonce)
+    }
+
+    fn seal_for(
+        &self,
+        endpoint: Endpoint,
+        inner: &Value,
+        stream: bool,
+        nonce: [u8; 16],
+    ) -> (Vec<u8>, [u8; 32]) {
         let (envelope, secret) = encrypt_request_envelope_for_client(
             inner,
-            Endpoint::ChatCompletions,
+            endpoint,
             MODEL,
             stream,
             EncryptionAlgo::Ed25519,
@@ -126,9 +161,13 @@ impl Client {
     }
 
     fn request(&self, body: Vec<u8>, max_tokens: Option<&str>) -> Request<Body> {
+        self.request_to("/v1/chat/completions", body, max_tokens)
+    }
+
+    fn request_to(&self, uri: &str, body: Vec<u8>, max_tokens: Option<&str>) -> Request<Body> {
         let mut request = Request::builder()
             .method("POST")
-            .uri("/v1/chat/completions")
+            .uri(uri)
             .header("authorization", "Bearer test-token")
             .header("content-type", "application/json")
             .header("x-signing-algo", "ed25519")
@@ -380,6 +419,105 @@ async fn v4_inner_fields_over_the_header_are_refused_without_saying_why() {
         assert_ne!(error["error"]["code"], "e2ee_replay");
     }
     assert!(seen.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn v4_web_context_search_is_refused_even_where_search_is_configured() {
+    // Its loop runs a generation per search round, each bounded on its own,
+    // so the total could pass the header.
+    let (url, seen) = backend().await;
+    let app = common::build_test_app(
+        &url,
+        common::TestAppOptions {
+            web_context_search_url: Some(format!("{url}/search")),
+            web_context_search_api_key: Some("test-search-key".to_string()),
+            ..options(true)
+        },
+    );
+    let client = Client::new(47);
+    let inner = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "news?"}],
+        "stream": true,
+        "tools": [{"type": "web_context_search"}]
+    });
+    let (body, _) = client.seal(&inner, true, [0x80; 16]);
+    let (status, response) = send(&app, client.request(body, Some("64"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(error["error"]["message"], "Invalid encrypted request");
+    assert!(seen.lock().await.is_empty());
+
+    // The refusal is the guard's: switched off, the same request reaches
+    // the engine.
+    let open = common::build_test_app(
+        &url,
+        common::TestAppOptions {
+            web_context_search_url: Some(format!("{url}/search")),
+            web_context_search_api_key: Some("test-search-key".to_string()),
+            ..options(false)
+        },
+    );
+    let (body, _) = client.seal(&inner, true, [0x81; 16]);
+    send(&open, client.request(body, None)).await;
+    assert_eq!(seen.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn v4_text_completions_are_guarded_the_same_way() {
+    let (url, seen) = backend().await;
+    let app = app(&url, true);
+    let client = Client::new(48);
+    let inner = json!({"model": MODEL, "prompt": "Say hello"});
+    let seal = |inner: &Value, nonce: u8| {
+        client
+            .seal_for(Endpoint::Completions, inner, false, [nonce; 16])
+            .0
+    };
+
+    // No header: refused before decryption.
+    let (status, response) = send(
+        &app,
+        client.request_to("/v1/completions", seal(&inner, 0x90), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(error["error"]["param"], "X-Orbio-Max-Tokens");
+
+    // More than one choice, or over the header: refused after decryption.
+    for (i, (field, value)) in [
+        ("best_of", json!(4)),
+        ("n", json!(2)),
+        ("max_tokens", json!(17)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sealed = inner.clone();
+        sealed[field] = value;
+        let body = seal(&sealed, 0x91 + i as u8);
+        let (status, response) =
+            send(&app, client.request_to("/v1/completions", body, Some("16"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+        let error: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(error["error"]["message"], "Invalid encrypted request");
+    }
+    assert!(seen.lock().await.is_empty());
+
+    // Within the header: served, with max_tokens set to it.
+    let (status, response) = send(
+        &app,
+        client.request_to("/v1/completions", seal(&inner, 0x9F), Some("16")),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    assert_eq!(seen.lock().await[0]["max_tokens"], 16);
 }
 
 #[tokio::test]
