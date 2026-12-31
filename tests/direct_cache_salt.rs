@@ -245,9 +245,9 @@ async fn direct_client_value_is_isolated_and_never_forwarded() {
 #[tokio::test]
 async fn trusted_caller_salt_is_namespaced_and_not_forwarded_raw() {
     let h = harness().await;
-    let key = vllm_proxy_rs::cache_salt::EnclaveKey::testing();
+    let key = vllm_proxy_rs::orbio::cache_salt::EnclaveKey::testing();
     let expected =
-        vllm_proxy_rs::cache_salt::derive_unsealed(key.as_bytes(), b"gateway-derived-value");
+        vllm_proxy_rs::orbio::cache_salt::derive_unsealed(key.as_bytes(), b"gateway-derived-value");
     for uri in ROUTES {
         for stream in [false, true] {
             let body = body_for(uri, stream, Some(json!("gateway-derived-value")));

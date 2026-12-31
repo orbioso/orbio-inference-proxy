@@ -33,7 +33,6 @@ fn build_test_app(mock_url: &str) -> axum::Router {
     let base = mock_url.trim_end_matches('/');
 
     let config = config::Config {
-        model_list: None,
         replica_state: None,
         model_name: "bench-model".to_string(),
         tokens: vec!["bench-token".to_string()],
@@ -78,8 +77,6 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,
         cloud_api_usage_token: None,
-        usage_report: Default::default(),
-        usage_report_transport: Default::default(),
         compose_manager_url: None,
         tls_cert_path: None,
         timeout_secs: 30,
@@ -105,56 +102,28 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         ohttp_max_response_size: 32 * 1024 * 1024,
         listen_port: 8000,
         listen_addr: "127.0.0.1".to_string(),
-        backend_token: None,
-        backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
-        stream_error_peek_ms: 0,
-        stream_commit_ms: 0,
-        first_token_deadline_ms: 0,
-        first_token_deadline_per_1k_tokens_ms: 0,
-        first_token_deadline_max_ms: 0,
         rejected_content_part_types: Vec::new(),
-        models_document_url: None,
-        capacity_requests_per_minute: 0,
-        discount_to_user: None,
+        disabled_routes: Vec::new(),
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),
-        reasoning_off_effort: "none".to_string(),
         allowed_org_ids: Vec::new(),
-        sse_keepalive_secs: 0,
-        admission_max_inflight: 0,
-        admission_tier_borrowing: false,
-        admission_long_max_inflight_per_host: 0,
-        admission_long_reserved_inflight: 0,
-        admission_start_inflight: 0,
-        admission_ramp_step: 8,
-        admission_ramp_interval_secs: 1800,
-        admission_ttft_p95_max_ms: 30_000,
-        admission_backpressure_secs: 10,
-        admission_queue_saturated_at: 1,
-        admission_retry_after_secs: 2,
         backend_connect_failover: false,
-        affinity_hold_at_limit: false,
         backend_max_inflight: None,
-        backend_probe_urls: Vec::new(),
-        backend_long_context_urls: Vec::new(),
-        backend_long_context_probe_urls: Vec::new(),
-        long_context_above_tokens: 0,
-        backend_tier_strict: false,
-        backend_probe_interval_secs: 2,
         dstack_socket_path: "/var/run/dstack.sock".to_string(),
-        allow_plaintext_cache_salt: true,
+        orbio: Default::default(),
         gpu_evidence_delegate_url: None,
         gpu_evidence_delegate_timeout_secs: 30,
         web_context_search_url: None,
         web_context_search_api_key: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
         vllm_data_parallel_size: None,
         backend_conversation_affinity: false,
         backend_affinity_max_imbalance: 8,
@@ -174,17 +143,15 @@ fn build_test_app(mock_url: &str) -> axum::Router {
     let backend_pool = Arc::new(backend_pool::BackendPool::new(vec![mock_url.to_string()]));
 
     let state = AppState {
-        cache_salt_key: std::sync::Arc::new(vllm_proxy_rs::cache_salt::EnclaveKey::testing()),
-        models: None,
+        cache_salt_key: std::sync::Arc::new(vllm_proxy_rs::orbio::cache_salt::EnclaveKey::testing()),
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
-        usage_report_delivery: Default::default(),
         config: Arc::new(config),
         signing: Arc::new(signing_pair),
         cache: Arc::new(chat_cache),
         attestation_cache: Arc::new(attestation::AttestationCache::new(300)),
-        http_client: http_client.clone(),
-        backend_client: http_client,
+        http_client,
         metrics_handle,
         tls_cert_fingerprint: Arc::new(
             attestation::TlsCertTracker::new(None).expect("tracker for None path"),
@@ -194,9 +161,9 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         backend_affinity: Arc::new(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
-        admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
         ohttp_gateway: None,
         ohttp_attestation_ed25519: None,
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
     let rate_limiter = rate_limit::build_rate_limiter(10000, 20000);
@@ -304,6 +271,8 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
 
     // Pre-populate cache
     let report = types::AttestationReport {
+        encryption_public_key: None,
+        key_mode: None,
         model_name: "bench-model".to_string(),
         signing_address: "0xabcdef1234567890".to_string(),
         signing_algo: "ecdsa".to_string(),
@@ -318,6 +287,7 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
         .to_string(),
         event_log: serde_json::json!({"entries": []}),
         info: serde_json::json!({"version": "1.0"}),
+        dstack_attestation: None,
         tls_cert_fingerprint: None,
     };
     rt.block_on(cache.set("ecdsa", false, report.clone(), None, None));
@@ -342,6 +312,8 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
 
 fn bench_attestation_report_serialization(c: &mut Criterion) {
     let report = types::AttestationReport {
+        encryption_public_key: None,
+        key_mode: None,
         model_name: "bench-model".to_string(),
         signing_address: "0xabcdef1234567890abcdef1234567890abcdef12".to_string(),
         signing_algo: "ecdsa".to_string(),
@@ -362,6 +334,7 @@ fn bench_attestation_report_serialization(c: &mut Criterion) {
             {"type": "measure", "data": "another event"},
         ]}),
         info: serde_json::json!({"version": "1.0", "tcb": "123"}),
+        dstack_attestation: None,
         tls_cert_fingerprint: None,
     };
 

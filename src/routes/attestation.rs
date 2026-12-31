@@ -5,8 +5,9 @@ use axum::Json;
 use serde::Deserialize;
 
 use crate::attestation::AttestationResult;
+use crate::encryption::EncryptionAlgo;
 use crate::error::AppError;
-use crate::types::AttestationResponse;
+use crate::types::{AttestationResponse, ModelKeyMode};
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -14,8 +15,10 @@ pub struct AttestationQuery {
     pub signing_algo: Option<String>,
     pub nonce: Option<String>,
     pub signing_address: Option<String>,
+    pub signing_public_key: Option<String>,
+    pub key_mode: Option<ModelKeyMode>,
     /// Include TLS certificate fingerprint in the report data.
-    /// Defaults to false; when true, report_data[..32] = SHA256(signing_address || cert_fingerprint).
+    /// The selected key mode determines how the quote binds the fingerprint.
     /// `false` (the Orbio gateway) binds report_data as pubkey || nonce.
     pub include_tls_fingerprint: Option<bool>,
     /// Canonical model id. When present it must equal this instance's
@@ -63,32 +66,54 @@ pub async fn attestation_report(
 
     let signing_algo = query.signing_algo.as_deref().unwrap_or("ecdsa");
 
-    if signing_algo != "ecdsa" && signing_algo != "ed25519" {
-        return Err(AppError::BadRequest(
-            "Invalid signing algorithm. Must be 'ed25519' or 'ecdsa'".to_string(),
-        ));
-    }
-
-    let (signing_address, signing_address_bytes, signing_public_key) = match signing_algo {
-        "ecdsa" => (
-            state.signing.ecdsa.signing_address.clone(),
-            state.signing.ecdsa.signing_address_bytes.clone(),
-            state.signing.ecdsa.signing_public_key.clone(),
+    let algo = match signing_algo {
+        "ecdsa" => EncryptionAlgo::Ecdsa,
+        "ed25519" => EncryptionAlgo::Ed25519,
+        value => EncryptionAlgo::Pq(
+            crate::pq_v4::Profile::parse(value)
+                .ok_or_else(|| AppError::BadRequest("Invalid signing algorithm".into()))?,
         ),
-        "ed25519" => (
-            state.signing.ed25519.signing_address.clone(),
-            state.signing.ed25519.signing_address_bytes.clone(),
-            state.signing.ed25519.signing_public_key.clone(),
-        ),
-        _ => unreachable!(),
     };
+    let ephemeral_signer = state
+        .ephemeral_signers
+        .as_ref()
+        .map(|signers| signers.signer(algo));
+    let (signing_address, signing_address_bytes, signing_public_key): (&str, &[u8], &str) =
+        match (query.key_mode, algo) {
+            (Some(ModelKeyMode::Ephemeral), _) => ephemeral_signer
+                .as_ref()
+                .ok_or(AppError::EphemeralModelKeyUnavailable)?
+                .identity(),
+            (None, EncryptionAlgo::Pq(_)) => {
+                return Err(AppError::BadRequest("PQ requires ephemeral keys".into()))
+            }
+            (None, EncryptionAlgo::Ecdsa) => (
+                &state.signing.ecdsa.signing_address,
+                &state.signing.ecdsa.signing_address_bytes,
+                &state.signing.ecdsa.signing_public_key,
+            ),
+            (None, EncryptionAlgo::Ed25519) => (
+                &state.signing.ed25519.signing_address,
+                &state.signing.ed25519.signing_address_bytes,
+                &state.signing.ed25519.signing_public_key,
+            ),
+        };
 
     // A signing address for a different key is 503 with the exact
     // NEAR text `Signing address not found` (checked before any quote).
-    if let Some(requested_addr) = &query.signing_address {
-        if normalize_hex_address(&signing_address) != normalize_hex_address(requested_addr) {
-            return Err(AppError::SigningAddressNotFound);
-        }
+    if query.signing_address.as_deref().is_some_and(|address| {
+        normalize_hex_address(signing_address) != normalize_hex_address(address)
+    }) {
+        return Err(AppError::SigningAddressNotFound);
+    }
+    if query
+        .signing_public_key
+        .as_deref()
+        .is_some_and(|key| !signing_public_key.eq_ignore_ascii_case(key))
+    {
+        return Err(AppError::NotFound(
+            "Signing public key not found on this server".into(),
+        ));
     }
 
     let include_tls = query.include_tls_fingerprint.unwrap_or(false);
@@ -106,6 +131,10 @@ pub async fn attestation_report(
     } else {
         None
     };
+    if include_tls && tls_fp_snapshot.is_none() {
+        return Err(AppError::TlsFingerprintUnavailable);
+    }
+
     let compose = state
         .config
         .compose_manager_url
@@ -114,10 +143,17 @@ pub async fn attestation_report(
     let (result, cm_attestation) = crate::attestation::generate_attestation_with_compose(
         crate::attestation::AttestationParams {
             model_name: &state.config.model_name,
-            signing_address: &signing_address,
+            signing_address,
             signing_algo,
-            signing_public_key: &signing_public_key,
-            signing_address_bytes: &signing_address_bytes,
+            signing_public_key,
+            encryption_public_key: match &ephemeral_signer {
+                Some(crate::signing::EphemeralSigner::Pq(keys, _)) => {
+                    Some(&keys.encryption_public_key)
+                }
+                _ => None,
+            },
+            signing_address_bytes,
+            key_mode: query.key_mode,
             nonce: query.nonce.as_deref(),
             gpu_no_hw_mode: state.config.gpu_no_hw_mode,
             tls_cert_fingerprint: tls_fp_snapshot.as_deref(),
@@ -146,7 +182,11 @@ pub async fn attestation_report(
         )
             .into_response()),
         AttestationResult::Fresh(report) => {
-            let ohttp_attestation = state.ohttp_attestation_ed25519.clone();
+            let ohttp_attestation = if query.key_mode.is_none() {
+                state.ohttp_attestation_ed25519.clone()
+            } else {
+                None
+            };
 
             // Cache nonce-less reports so subsequent requests get the full response
             // including compose-manager attestation.

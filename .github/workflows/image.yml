@@ -50,8 +50,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/50zero/orbio-inference-proxy:sha-${{ steps.tags.outputs.short }}
-            ghcr.io/50zero/orbio-inference-proxy:latest
+            ghcr.io/orbioso/orbio-inference-proxy:sha-${{ steps.tags.outputs.short }}
+            ghcr.io/orbioso/orbio-inference-proxy:latest
 
       - name: Job summary
         env:

@@ -4,11 +4,31 @@ use serde_json::value::RawValue;
 /// Cached signature data for a chat completion, stored in the cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedChat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<PqSignature>,
     pub text: String,
-    pub signature_ecdsa: String,
-    pub signing_address_ecdsa: String,
-    pub signature_ed25519: String,
-    pub signing_address_ed25519: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_ecdsa: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_address_ecdsa: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_ed25519: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_address_ed25519: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PqSignature {
+    pub signing_algo: String,
+    pub signing_address: String,
+    pub signature: String,
+}
+
+/// Explicit model key mode. The absence of a mode selects the existing KMS contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKeyMode {
+    Ephemeral,
 }
 
 /// Attestation report returned by GET /v1/attestation/report.
@@ -18,13 +38,25 @@ pub struct AttestationReport {
     pub signing_address: String,
     pub signing_algo: String,
     pub signing_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_public_key: Option<String>,
+    /// Ephemeral reports use a dedicated quote commitment to the mode, algorithm, key and model.
+    /// Default-mode reports omit this field; they never emit `kms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_mode: Option<ModelKeyMode>,
     pub request_nonce: String,
     pub intel_quote: String,
     pub nvidia_payload: String,
     pub event_log: serde_json::Value,
     pub info: serde_json::Value,
+    /// dstack `Attest` output (hex) on CPU TEEs other than Intel TDX, e.g.
+    /// AMD SEV-SNP. `intel_quote` is empty and `event_log` is `[]` then; the
+    /// attestation carries the platform report and its event log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dstack_attestation: Option<String>,
     /// SHA-256 hash of the TLS certificate's SPKI, if configured.
-    /// When present, report_data[..32] = SHA256(signing_address_bytes || cert_fingerprint_bytes).
+    /// For the default key mode, report_data[..32] hashes the address and fingerprint.
+    /// Ephemeral reports also bind the mode in that digest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_cert_fingerprint: Option<String>,
 }

@@ -142,7 +142,8 @@ it does not accept an encrypted salt that has no MAC.
 
 No E2EE headers. The existing direct-caller binding still runs first: an
 `sk-` caller gets the organization/workspace digest from `cache_salt::apply`,
-and a config-token caller's string salt is left as they sent it (or absent).
+and a config-token caller's string salt is left as they sent it (or absent;
+a trusted `X-NearAI-Cache-Salt` header replaces it).
 
 A string salt is then replaced with
 
@@ -161,7 +162,7 @@ salt before this derivation existed.
 
 ## Responses
 
-On the sealed path (chat and text completions, JSON and SSE) the proxy
+On the sealed v1-v3 path (chat and text completions, JSON and SSE) the proxy
 deletes `usage.prompt_tokens_details.cached_tokens` before the body is
 returned. `prompt_tokens`, `completion_tokens`, and `total_tokens` stay in
 the clear for billing. `audio_tokens` stays. If `prompt_tokens_details`
@@ -226,3 +227,19 @@ MAC `a51a0f5bb57dea9e3d7b35d409866234dfa63aa4d89c6b694bb19caca75a0ec5`.
 The sealed row and the unsealed row differ. The 64-hex row is
 `HMAC(k_enclave, "plain" ||` the 64 characters`)`, not the HMAC of the
 32 bytes those characters decode to (`7a5bad3beb418ecf72b98ccd570a9dfc5469d502612522854eff38a95e97dc18`).
+
+### E2EE v4
+
+None of the above applies to a v4 request. Its whole body, `cache_salt`
+included, is one sealed frame, so the gateway sees no salt and sends no MAC.
+Upstream's `cache_salt::apply_for_e2ee_v4` partitions it inside the TEE after
+decryption: an inner `cache_salt` is hashed into a v4-only namespace, and a
+request without one gets a per-request secret namespace. The code above lives
+in `src/orbio/cache_salt.rs` and runs only for plaintext and v1-v3 requests,
+before they are decrypted.
+
+A v4 response keeps `cached_tokens` in its typed outer usage, as upstream
+reports it. The deletion above guards against a gateway that can choose or
+replay a namespace and read the cache hits it gets. A v4 namespace is sealed,
+so that probe does not exist, and cached input can be billed at its own
+rate.
