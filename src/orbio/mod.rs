@@ -31,7 +31,8 @@ pub struct Settings {
     /// salts. See `docs/cache-salt.md`.
     pub allow_plaintext_cache_salt: bool,
     /// Enforce [`output_guard`] on E2EE v4 chat and text completions
-    /// (`ORBIO_V4_OUTPUT_GUARD`, default on; `0` turns it off).
+    /// (`ORBIO_V4_OUTPUT_GUARD`, default on; only an explicit `0`, `false`,
+    /// `no` or `off` turns it off, see [`output_guard::enabled_from`]).
     pub v4_output_guard: bool,
 }
 
@@ -49,7 +50,7 @@ impl Settings {
     pub fn from_env() -> Self {
         Self {
             allow_plaintext_cache_salt: env_flag_default_on("ALLOW_PLAINTEXT_CACHE_SALT"),
-            v4_output_guard: env_flag_default_on("ORBIO_V4_OUTPUT_GUARD"),
+            v4_output_guard: output_guard::enabled_from_env(),
         }
     }
 }

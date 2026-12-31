@@ -22,7 +22,9 @@
 //! Only v4 requests are guarded, on `/v1/chat/completions` and
 //! `/v1/completions`. v1-v3 requests keep their visible
 //! fields and plaintext (zero retention) requests are not touched. On by
-//! default (`ORBIO_V4_OUTPUT_GUARD=0` turns it off). Error messages never echo
+//! default, and the switch fails closed: only an explicit `0`, `false`, `no`
+//! or `off` in `ORBIO_V4_OUTPUT_GUARD` turns it off ([`enabled_from`]).
+//! Error messages never echo
 //! the caller's values; after decryption the route also reduces them to
 //! upstream's generic "Invalid encrypted request", so the gateway learns only
 //! that the sealed request was refused before generation.
@@ -35,6 +37,27 @@ use crate::error::AppError;
 
 /// Header carrying the most completion tokens the gateway held balance for.
 pub const MAX_TOKENS_HEADER: &str = "x-orbio-max-tokens";
+
+/// Environment variable that switches the guard.
+pub const SWITCH_ENV: &str = "ORBIO_V4_OUTPUT_GUARD";
+
+/// Whether the guard is on for a value of [`SWITCH_ENV`]. Only an explicit
+/// `0`, `false`, `no` or `off` (any case, trimmed) turns it off; unset, blank
+/// or anything else, a typo included, leaves it on.
+pub fn enabled_from(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// [`enabled_from`] on the process environment. A value that is not UTF-8
+/// leaves the guard on.
+pub fn enabled_from_env() -> bool {
+    enabled_from(std::env::var(SWITCH_ENV).ok().as_deref())
+}
 
 /// Longest accepted header value: enough digits for `u32::MAX`.
 const MAX_HEADER_DIGITS: usize = 10;
@@ -185,6 +208,27 @@ mod tests {
     use super::*;
     use crate::encryption::EncryptionAlgo;
     use serde_json::json;
+
+    #[test]
+    fn the_switch_turns_off_only_for_an_explicit_off_value() {
+        for off in ["0", "false", "no", "off", "FALSE", " Off ", "No"] {
+            assert!(!enabled_from(Some(off)), "{off:?}");
+        }
+        for on in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("1"),
+            Some("true"),
+            Some("yes"),
+        ] {
+            assert!(enabled_from(on), "{on:?}");
+        }
+        // Typos and anything unrecognised fail closed.
+        for typo in ["on", "ture", "flase", "of", "disabled", "00", "0 0", "none"] {
+            assert!(enabled_from(Some(typo)), "{typo:?}");
+        }
+    }
 
     fn ctx(version: u8) -> EncryptionContext {
         EncryptionContext {
