@@ -162,7 +162,7 @@ salt before this derivation existed.
 
 ## Responses
 
-On the sealed path (chat and text completions, JSON and SSE) the proxy
+On the sealed v1-v3 path (chat and text completions, JSON and SSE) the proxy
 deletes `usage.prompt_tokens_details.cached_tokens` before the body is
 returned. `prompt_tokens`, `completion_tokens`, and `total_tokens` stay in
 the clear for billing. `audio_tokens` stays. If `prompt_tokens_details`
@@ -237,3 +237,9 @@ decryption: an inner `cache_salt` is hashed into a v4-only namespace, and a
 request without one gets a per-request secret namespace. The code above lives
 in `src/orbio/cache_salt.rs` and runs only for plaintext and v1-v3 requests,
 before they are decrypted.
+
+A v4 response keeps `cached_tokens` in its typed outer usage, as upstream
+reports it. The deletion above guards against a gateway that can choose or
+replay a namespace and read the cache hits it gets. A v4 namespace is sealed,
+so that probe does not exist, and cached input can be billed at its own
+rate.
