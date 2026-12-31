@@ -20,6 +20,21 @@ pub enum AppError {
     #[error("{0}")]
     BadRequest(String),
 
+    /// Duplicate E2EE v4 `(reply_key, request_nonce)` observed within the replay window.
+    /// Emits a distinct error code (`e2ee_replay`) so gateway retries can distinguish
+    /// replay collisions from ordinary client 400s.
+    #[error("Duplicate encrypted request nonce")]
+    E2eeReplay,
+
+    #[error("Requested ephemeral model key is stale")]
+    StaleModelKey { fingerprint: String },
+
+    #[error("Ephemeral model keys are unavailable on this instance")]
+    EphemeralModelKeyUnavailable,
+
+    #[error("TLS fingerprint is unavailable for the requested attestation binding")]
+    TlsFingerprintUnavailable,
+
     /// A request field outside the bounds the proxy forwards
     /// (`request_guard.rs`): OpenAI's 400 shape with `param` set. The message
     /// never echoes the caller's value.
@@ -49,31 +64,17 @@ pub enum AppError {
     #[error("rate limit exceeded")]
     RateLimited,
 
-    /// Refused rather than queued: 429 with `Retry-After`. Lane admission
-    /// (`admission.rs`) refuses before anything is sent upstream; a missed
-    /// first-token deadline (`proxy.rs`) refuses a request that was already
-    /// dispatched, dropping the upstream attempt with it.
+    /// Refused rather than queued: 429 with `Retry-After`.
     #[error("overloaded ({reason})")]
     Overloaded {
         reason: &'static str,
         retry_after_secs: u64,
     },
 
-    /// Strict context tiers (`VLLM_BACKEND_TIER_STRICT`, `context_tier.rs`)
-    /// with admission disabled: the request's tier has no healthy backend at
-    /// all, and there is no `Permit` to build the 429 `Overloaded` shape
-    /// from. A 503 keeps it distinct from `upstream_unreachable` (a transport
-    /// failure) and from a 4xx (nothing was wrong with the request); a
-    /// dedicated variant (rather than reusing `UpstreamParsed`) keeps
-    /// `http_errors_total{error_type}` at `"tier_unavailable"` instead of the
-    /// generic `"upstream"` every `UpstreamParsed` response is labelled with.
-    #[error("no healthy backend in the requested context tier")]
-    TierUnavailable { retry_after_secs: u64 },
-
-    /// Gateway list mode (`model_list.rs`): the request's `model` is not one
-    /// of the configured ids (`Some`), or is missing or not a string (`None`).
-    /// The message leaves the name out: it is the caller's string and must
-    /// not reach a log line.
+    /// The request's `model` is not the one this process serves
+    /// (`model_guard.rs`). `None` does not echo the name in the response. The
+    /// message leaves the name out: it is the caller's string and must not
+    /// reach a log line.
     #[error("model not found")]
     ModelNotFound { model: Option<String> },
 
@@ -138,13 +139,72 @@ impl AppError {
             other => other,
         }
     }
+
+    /// Sanitize any error produced AFTER decrypting an E2EE v4 inner request so
+    /// private inner field names, nested schema paths, document counts, or tool
+    /// usage never leak out of the TEE in plaintext responses.
+    pub(crate) fn for_encrypted_v4_post_decrypt(self, is_v4: bool) -> Self {
+        if !is_v4 {
+            return self;
+        }
+        let sanitized = self.for_encrypted_request(true);
+        match sanitized {
+            Self::BadRequest(_) | Self::InvalidParam { .. } => {
+                Self::BadRequest("Invalid encrypted request".to_string())
+            }
+            Self::ModelNotFound { .. } => Self::ModelNotFound { model: None },
+            other => other,
+        }
+    }
+
+    /// True when the error guarantees no model output or side effect occurred, so
+    /// an E2EE v4 replay-cache reservation may safely be released for retry.
+    ///
+    /// Callers must additionally call `commit_replay()` at every dispatch/generation
+    /// boundary so post-generation failures (for example a mid-stream 429/503 or
+    /// post-inference signing/billing failure) never release a committed nonce.
+    pub(crate) fn is_guaranteed_pre_execution_failure(&self) -> bool {
+        match self {
+            Self::Overloaded { .. }
+            | Self::RateLimited
+            | Self::BadRequest(_)
+            | Self::InvalidParam { .. }
+            | Self::Unauthorized
+            | Self::Forbidden
+            | Self::InsufficientCredits
+            | Self::ModelNotFound { .. }
+            | Self::ModelKeyMismatch
+            | Self::PayloadTooLarge { .. } => true,
+            Self::Upstream { status, .. } => {
+                *status == StatusCode::TOO_MANY_REQUESTS
+                    || *status == StatusCode::SERVICE_UNAVAILABLE
+                    || status.is_client_error()
+            }
+            Self::UpstreamParsed {
+                status, error_type, ..
+            } => {
+                error_type == "upstream_unreachable"
+                    || *status == StatusCode::TOO_MANY_REQUESTS
+                    || *status == StatusCode::SERVICE_UNAVAILABLE
+                    || status.is_client_error()
+            }
+            Self::BillingUnavailable
+            | Self::E2eeReplay
+            | Self::StaleModelKey { .. }
+            | Self::EphemeralModelKeyUnavailable
+            | Self::TlsFingerprintUnavailable
+            | Self::SigningAddressNotFound
+            | Self::NotFound(_)
+            | Self::Internal(_) => false,
+        }
+    }
 }
 
 /// Longest requested model name echoed back in the `model_not_found` message.
 const MODEL_NOT_FOUND_ECHO_MAX_BYTES: usize = 256;
 
 /// `Retry-After` on an engine admission rejection rewritten to 429: the
-/// engine's queue drains in seconds, same as the gateway's own default.
+/// engine's queue drains in seconds.
 const ENGINE_REJECTION_RETRY_AFTER: &str = "2";
 
 impl IntoResponse for AppError {
@@ -165,8 +225,8 @@ impl IntoResponse for AppError {
                 };
                 // An engine admission rejection rewritten to 429 (queue full,
                 // or a queued request displaced by a higher-priority one) is
-                // back-pressure like the gateway's own refusals: same type,
-                // same Retry-After, so clients handle both the same way.
+                // back-pressure like the proxy's own refusals: same type, with
+                // a Retry-After, so clients handle both the same way.
                 let overloaded = *status == StatusCode::TOO_MANY_REQUESTS;
                 let error_type = if overloaded {
                     "overloaded".to_string()
@@ -272,6 +332,47 @@ impl IntoResponse for AppError {
                 });
                 return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();
             }
+            AppError::E2eeReplay => {
+                metrics::counter!("http_errors_total", "error_type" => "e2ee_replay").increment(1);
+                let body = serde_json::json!({
+                    "error": {
+                        "message": "Duplicate encrypted request nonce",
+                        "type": "e2ee_replay",
+                        "param": null,
+                        "code": "e2ee_replay",
+                    }
+                });
+                return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();
+            }
+            AppError::StaleModelKey { fingerprint } => {
+                metrics::counter!("http_errors_total", "error_type" => "stale_model_key")
+                    .increment(1);
+                let body = serde_json::json!({
+                    "error": {
+                        "message": "Re-attest the model before retrying",
+                        "type": "invalid_request_error",
+                        "param": "X-Model-Pub-Key",
+                        "code": "stale_model_key",
+                        "key_fingerprint": fingerprint,
+                    }
+                });
+                return (
+                    StatusCode::CONFLICT,
+                    [("x-should-retry", "false")],
+                    axum::Json(body),
+                )
+                    .into_response();
+            }
+            AppError::TlsFingerprintUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                self.to_string(),
+                "tls_fingerprint_unavailable",
+            ),
+            AppError::EphemeralModelKeyUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                self.to_string(),
+                "ephemeral_model_key_unavailable",
+            ),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone(), "bad_request"),
             AppError::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
@@ -309,11 +410,6 @@ impl IntoResponse for AppError {
                 "The endpoint is at capacity. Please retry later.".to_string(),
                 "overloaded",
             ),
-            AppError::TierUnavailable { .. } => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No healthy backend in the requested context tier".to_string(),
-                "tier_unavailable",
-            ),
             AppError::Internal(_) => {
                 error!(error_kind = "internal", "Internal server error");
                 (
@@ -336,14 +432,10 @@ impl IntoResponse for AppError {
         });
 
         let mut response = (status, axum::Json(body)).into_response();
-        let retry_after_secs = match self {
-            AppError::Overloaded {
-                retry_after_secs, ..
-            }
-            | AppError::TierUnavailable { retry_after_secs } => Some(retry_after_secs),
-            _ => None,
-        };
-        if let Some(retry_after_secs) = retry_after_secs {
+        if let AppError::Overloaded {
+            retry_after_secs, ..
+        } = self
+        {
             if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string()) {
                 response
                     .headers_mut()
@@ -351,25 +443,6 @@ impl IntoResponse for AppError {
             }
         }
         response
-    }
-}
-
-impl From<crate::admission::Rejected> for AppError {
-    fn from(rejected: crate::admission::Rejected) -> Self {
-        AppError::Overloaded {
-            reason: rejected.reason.as_str(),
-            retry_after_secs: rejected.retry_after.as_secs().max(1),
-        }
-    }
-}
-
-impl AppError {
-    /// See `AppError::TierUnavailable`. `retry_after_secs` should be the same
-    /// value the admission path's own 429 would carry
-    /// (`Config::admission_retry_after_secs`) so a caller sees one consistent
-    /// number for this deployment regardless of which refusal it hits.
-    pub fn tier_unavailable(retry_after_secs: u64) -> Self {
-        AppError::TierUnavailable { retry_after_secs }
     }
 }
 
@@ -470,25 +543,6 @@ mod tests {
         let (status, json) = response_to_json(response).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(json["error"]["type"], "overloaded");
-    }
-
-    #[tokio::test]
-    async fn test_tier_unavailable_error_carries_retry_after_and_distinct_type() {
-        let err = AppError::tier_unavailable(2);
-        let response = err.into_response();
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()),
-            Some("2")
-        );
-        let (status, json) = response_to_json(response).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        // Distinct from `UpstreamParsed`/`Upstream`, which both label
-        // `http_errors_total{error_type="upstream"}` regardless of the
-        // parsed type — this refusal must be countable on its own.
-        assert_eq!(json["error"]["type"], "tier_unavailable");
     }
 
     #[tokio::test]

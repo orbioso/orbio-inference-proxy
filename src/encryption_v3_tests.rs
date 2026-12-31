@@ -42,6 +42,7 @@ fn encrypt_request(
 ) -> String {
     let aad = ctx.request_aad(field).unwrap();
     let bytes = match ctx.algo {
+        EncryptionAlgo::Pq(_) => panic!("PQ requires v4"),
         EncryptionAlgo::Ecdsa => ecies::encrypt_with_aad(
             text.as_bytes(),
             &ecies::parse_client_pubkey(&hex::decode(&server.ecdsa.signing_public_key).unwrap())
@@ -273,7 +274,7 @@ fn v3_encrypts_json_and_stream_fields_regardless_of_flag() {
 #[test]
 fn malformed_version_does_not_select_legacy() {
     let vector = vectors().remove(0);
-    for version in ["invalid", "", "4"] {
+    for version in ["invalid", "", "5"] {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-signing-algo", "ecdsa".parse().unwrap());
         headers.insert(

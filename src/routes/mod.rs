@@ -42,78 +42,85 @@ pub const ROUTE_OHTTP_WELL_KNOWN: &str = "/.well-known/ohttp-gateway";
 pub const ROUTE_OHTTP_CONFIG: &str = "/v1/ohttp/config";
 pub const ROUTE_OHTTP_RELAY: &str = "/ohttp";
 
+/// Response header advertising that this proxy hashes exact wire request bodies
+/// (no `X-Request-Hash` override) and honors `X-NearAI-Include-Usage` and
+/// `X-NearAI-Cache-Salt` from trusted gateways forwarding raw client bodies.
+pub const VERBATIM_REQUEST_HEADER: &str = "x-nearai-verbatim-request";
+
+async fn verbatim_request_capability_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::HeaderName::from_static(VERBATIM_REQUEST_HEADER),
+        axum::http::HeaderValue::from_static("1"),
+    );
+    response
+}
+
 /// What a POST route does with the client body. Every POST route is declared
 /// in [`POST_ROUTES`] with one of these, so a new route has to say how its
 /// body reaches an engine before it can be registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientBody {
-    /// A JSON body forwarded to an engine or backend. It goes through
-    /// `forward_body::prepare` (the chat route runs its two halves
-    /// separately): the request field rules, and media inlining when
-    /// `VLLM_PROXY_INLINE_MEDIA` is on, so no media URL reaches the engine.
+    /// A JSON body forwarded to an engine or backend. `forward_body::prepare`
+    /// applies the request field rules and content policy, then inlines media
+    /// when `VLLM_PROXY_INLINE_MEDIA` is on so no media URL reaches the engine.
+    /// The chat route runs the checks and media inlining separately.
     Forwarded,
     /// Not run through `forward_body::prepare`; the text says why.
     OptOut(&'static str),
 }
 
-/// One POST route: its path, what happens to its body, whether gateway list
-/// mode serves it, and its handler.
+/// One POST route: its path, what happens to its body, and its handler.
 pub struct PostRoute {
     pub path: &'static str,
     pub body: ClientBody,
-    pub in_model_list: bool,
     handler: fn() -> MethodRouter<AppState>,
 }
 
-/// Every POST route of both routers. `build_router` and
-/// `build_model_list_router` register POST routes from this table only.
+/// Every POST route. `build_router` registers POST routes from this table
+/// only.
 pub const POST_ROUTES: &[PostRoute] = &[
     PostRoute {
         path: ROUTE_CHAT_COMPLETIONS,
         body: ClientBody::Forwarded,
-        in_model_list: true,
         handler: || post(chat::chat_completions),
     },
     PostRoute {
         path: ROUTE_COMPLETIONS,
         body: ClientBody::Forwarded,
-        in_model_list: true,
         handler: || post(completions::completions),
     },
     PostRoute {
         path: ROUTE_TOKENIZE,
         body: ClientBody::Forwarded,
-        in_model_list: false,
         handler: || post(passthrough::tokenize),
     },
     PostRoute {
         path: ROUTE_EMBEDDINGS,
         body: ClientBody::Forwarded,
-        in_model_list: false,
         handler: || post(passthrough::embeddings),
     },
     PostRoute {
         path: ROUTE_RERANK,
         body: ClientBody::Forwarded,
-        in_model_list: false,
         handler: || post(passthrough::rerank),
     },
     PostRoute {
         path: ROUTE_SCORE,
         body: ClientBody::Forwarded,
-        in_model_list: false,
         handler: || post(passthrough::score),
     },
     PostRoute {
         path: ROUTE_PRIVACY_CLASSIFY,
         body: ClientBody::Forwarded,
-        in_model_list: false,
         handler: || post(privacy::classify),
     },
     PostRoute {
         path: ROUTE_IMAGES_GENERATIONS,
         body: ClientBody::Forwarded,
-        in_model_list: false,
         handler: || post(passthrough::images_generations),
     },
     // Multipart upload routes: axum's `Multipart` extractor enforces the
@@ -130,7 +137,6 @@ pub const POST_ROUTES: &[PostRoute] = &[
              (none takes a URL; media arrives as uploaded bytes), each field passes \
              `RequestGuardConfig::keep_form_field` and the image bounds",
         ),
-        in_model_list: false,
         handler: || post(passthrough::images_edits).layer(DefaultBodyLimit::disable()),
     },
     PostRoute {
@@ -140,7 +146,6 @@ pub const POST_ROUTES: &[PostRoute] = &[
              forwarded (none takes a URL; audio arrives as uploaded bytes), each field passes \
              `RequestGuardConfig::keep_form_field`",
         ),
-        in_model_list: false,
         handler: || post(passthrough::audio_transcriptions).layer(DefaultBodyLimit::disable()),
     },
     // Internal — sibling proxies on the same host call this when
@@ -151,7 +156,6 @@ pub const POST_ROUTES: &[PostRoute] = &[
             "not forwarded to an engine: the typed body (a nonce) only drives local GPU \
              evidence collection",
         ),
-        in_model_list: false,
         handler: || post(internal::gpu_evidence),
     },
     // OHTTP Gateway (RFC 9458) — POST /ohttp is unauthenticated; auth may be
@@ -164,16 +168,34 @@ pub const POST_ROUTES: &[PostRoute] = &[
              (`validated_loopback_url`: chat, completions, transcriptions), so it gets that \
              route's checks",
         ),
-        in_model_list: false,
         handler: || post(ohttp::ohttp_relay),
     },
 ];
 
-fn with_post_routes(mut router: Router<AppState>, model_list: bool) -> Router<AppState> {
-    for route in POST_ROUTES {
-        if !model_list || route.in_model_list {
-            router = router.route(route.path, (route.handler)());
+fn route_disabled(disabled: &[String], path: &str) -> bool {
+    for entry in disabled {
+        if entry == path {
+            return true;
         }
+    }
+    false
+}
+
+fn with_post_routes(mut router: Router<AppState>, disabled: &[String]) -> Router<AppState> {
+    for route in POST_ROUTES {
+        if route_disabled(disabled, route.path) {
+            continue;
+        }
+        let handler = (route.handler)();
+        let handler = if crate::ephemeral_keys::supported_path(route.path) {
+            handler
+        } else {
+            handler.layer(axum::middleware::from_fn(
+                crate::ephemeral_keys::reject_unsupported_mode,
+            ))
+        };
+
+        router = router.route(route.path, handler);
     }
     router
 }
@@ -189,7 +211,7 @@ async fn unknown_route() -> AppError {
 
 /// What the process serves: the router for `state` behind the middleware
 /// stack, outermost first: HTTP metrics, the request id, the per-IP rate
-/// limit. `main` serves exactly this, and the list-mode tests drive it.
+/// limit. `main` serves exactly this.
 /// With OHTTP enabled, the process-wide `POST /ohttp` in-flight cap
 /// (`OHTTP_MAX_INFLIGHT`) is installed here for the relay handler to read.
 pub fn build_app(state: AppState) -> Router {
@@ -200,7 +222,7 @@ pub fn build_app(state: AppState) -> Router {
         ),
         trust_proxy_headers: state.config.rate_limit_trust_proxy_headers,
     };
-    let mut router = build_router_for(&state);
+    let mut router = build_router_with_disabled(&state.config.disabled_routes);
     if state.ohttp_gateway.is_some() {
         router = router.layer(axum::Extension(ohttp::BufferBudget::new(
             state.config.ohttp_buffer_budget,
@@ -221,37 +243,11 @@ pub fn build_app(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The router for `state`: every route for a process that serves one model,
-/// the model-list subset in gateway list mode.
-pub fn build_router_for(state: &AppState) -> Router<AppState> {
-    if state.models.is_some() {
-        build_model_list_router()
-    } else {
-        build_router()
-    }
-}
-
-/// Gateway list mode (`model_list.rs`): only what is defined for several
-/// models — chat completions, completions, the models document, health,
-/// metrics and the version. The other inference routes (tokenize, embeddings,
-/// rerank, score, images, audio, privacy), the engine metrics passthrough,
-/// attestation, signatures and OHTTP all assume the one model, backend pool
-/// and signing identity of a single-model process, so here they are the same
-/// 404 as any undeclared route.
-pub fn build_model_list_router() -> Router<AppState> {
-    let router = Router::new()
-        .route(ROUTE_VERSION, get(health::version))
-        .route(ROUTE_HEALTHZ, get(health::healthz))
-        .route(
-            ROUTE_METRICS,
-            get(crate::metrics_middleware::prometheus_metrics_handler),
-        )
-        .route(ROUTE_V1_MODELS, get(metrics::models))
-        .route(ROUTE_V1_MODEL_LIST, get(catalog::model_list));
-    with_post_routes(router, true).fallback(unknown_route)
-}
-
 pub fn build_router() -> Router<AppState> {
+    build_router_with_disabled(&[])
+}
+
+pub fn build_router_with_disabled(disabled: &[String]) -> Router<AppState> {
     let router = Router::new()
         // Unauthenticated health endpoints
         .route(ROUTE_ROOT, get(health::root))
@@ -275,12 +271,14 @@ pub fn build_router() -> Router<AppState> {
         .route(ROUTE_OHTTP_WELL_KNOWN, get(ohttp::ohttp_config))
         .route(ROUTE_OHTTP_CONFIG, get(ohttp::ohttp_config));
     // Authenticated endpoints, the internal route and the OHTTP relay.
-    // Direct access gets the deprecation headers (`direct_deprecation`); list
-    // mode only runs as a gateway lane, so it has no such layer.
-    with_post_routes(router, false)
+    // Direct access gets the deprecation headers (`direct_deprecation`).
+    with_post_routes(router, disabled)
         .fallback(unknown_route)
         .layer(axum::middleware::from_fn(
             crate::direct_deprecation::notice_middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            verbatim_request_capability_middleware,
         ))
 }
 
@@ -330,12 +328,5 @@ mod tests {
                 assert!(reason.len() > 20, "{}", route.path);
             }
         }
-        // Gateway list mode serves chat and completions only.
-        let list: Vec<&str> = POST_ROUTES
-            .iter()
-            .filter(|r| r.in_model_list)
-            .map(|r| r.path)
-            .collect();
-        assert_eq!(list, [ROUTE_CHAT_COMPLETIONS, ROUTE_COMPLETIONS]);
     }
 }

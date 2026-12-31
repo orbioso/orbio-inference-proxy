@@ -6,8 +6,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use vllm_proxy_rs::cache_salt::{self, EnclaveKey};
 use vllm_proxy_rs::encryption::{self, EncryptionAlgo, EncryptionContext};
+use vllm_proxy_rs::orbio::cache_salt::{self, EnclaveKey};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -24,6 +24,7 @@ fn encrypt_to_server(plain: &str) -> String {
     let to_server = EncryptionContext {
         algo: EncryptionAlgo::Ed25519,
         client_pub_key: server.ed25519.signing_address_bytes.clone(),
+        pq_bundle: None,
         version: 2,
         encrypt_all_fields: false,
     };

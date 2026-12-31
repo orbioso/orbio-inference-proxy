@@ -129,12 +129,11 @@ pub fn catalog_body(
 }
 
 fn deployment_ready(state: &AppState) -> bool {
-    if let Some(list) = &state.models {
-        list.iter()
-            .any(|model| model.backend_pool.healthy_count() > 0)
-    } else {
-        state.backend_pool.healthy_count() > 0
-    }
+    state
+        .backend_pool
+        .backends()
+        .iter()
+        .any(|backend| backend.healthy.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// GET /v1/model/list

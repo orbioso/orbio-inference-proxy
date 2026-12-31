@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
@@ -11,11 +12,6 @@ use crate::cache::{ChatCache, SignatureOwner};
 use crate::error::AppError;
 use crate::signing::SigningPair;
 use crate::{AppState, TracingIds};
-
-/// SSE comment line emitted by the optional stream keep-alive
-/// (`VLLM_PROXY_SSE_KEEPALIVE_SECS`). Per the SSE spec, lines starting with
-/// `:` are ignored by consumers.
-pub const SSE_KEEPALIVE_COMMENT: &[u8] = b": keep-alive\n\n";
 
 #[cfg(test)]
 #[path = "proxy_upstream_error_tests.rs"]
@@ -81,12 +77,17 @@ static VALIDATION_MSG_RE: std::sync::LazyLock<regex::Regex> =
 static PYDANTIC_V2_TYPE_RE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"type=(\w+)").unwrap());
 
+/// Regex to match Python object representations with a hexadecimal address.
+static PYTHON_OBJECT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"<(?:[^<>\r\n]|<[^<>\r\n]*>)+[ \t]+at[ \t]+0x[0-9a-fA-F]+>").unwrap()
+});
+
 /// Sanitize validation error messages to prevent leaking user conversation content.
 ///
 /// Backend validation errors (from SGLang/vLLM) include `'input'` and `'ctx'` fields
 /// containing the original request data, which may include user messages, AI responses,
-/// and other sensitive conversation content. This function strips those fields while
-/// preserving useful error type and message information.
+/// and other sensitive conversation content. This function strips those fields and
+/// normalizes Python object representations while preserving useful error types and messages.
 pub fn sanitize_validation_errors(message: &str) -> String {
     // Check for sensitive fields in both Python dict format ('input':, 'ctx':)
     // and pydantic v2 format (input_value=, input_type=)
@@ -95,10 +96,12 @@ pub fn sanitize_validation_errors(message: &str) -> String {
         message.contains("input_value=") || message.contains("input_type=");
 
     if !has_python_dict_fields && !has_pydantic_v2_fields {
-        return message.to_string();
+        return PYTHON_OBJECT_RE
+            .replace_all(message, "<object>")
+            .into_owned();
     }
 
-    message
+    let sanitized = message
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
@@ -152,7 +155,10 @@ pub fn sanitize_validation_errors(message: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    PYTHON_OBJECT_RE
+        .replace_all(&sanitized, "<object>")
+        .into_owned()
 }
 
 /// Render an upstream URL for logs without caller-controlled credential/query data.
@@ -262,20 +268,106 @@ fn message_is_queue_full(message: &str) -> bool {
         || message.contains("engine has reached its prefill token backlog limit")
 }
 
+/// Unified upstream JSON error extractor used across streaming, reassembly,
+/// first-event peek, plain JSON, and agent-loop paths so error detection,
+/// abort emission, and signing decisions always agree.
+pub(crate) fn extract_json_error(value: &serde_json::Value) -> Option<serde_json::Value> {
+    if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
+        if err.is_object() {
+            return Some(err.clone());
+        }
+        let message = match err {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        return Some(serde_json::json!({
+            "message": message,
+            "type": "upstream_error",
+        }));
+    }
+    if value.get("object").and_then(serde_json::Value::as_str) == Some("error") {
+        return Some(value.clone());
+    }
+    None
+}
+
+/// Exact media-type essence check for `text/event-stream` (ignoring optional
+/// `; charset=...` parameters).
+pub(crate) fn content_type_is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .is_some_and(|essence| essence.eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// True when an upstream HTTP status represents a guaranteed pre-execution
+/// rejection (admission backpressure or client validation error).
+fn is_pre_execution_upstream_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::SERVICE_UNAVAILABLE
+        || status.is_client_error()
+}
+
+/// Maximum bytes buffered while peeking the first complete SSE event.
+const MAX_FIRST_EVENT_PEEK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstEventPeekStatus {
+    NeedMore,
+    CompleteDataLine,
+    CompleteNonDataLine,
+}
+
+fn is_sse_preamble_line(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with(':')
+        || trimmed.starts_with("event:")
+        || trimmed.starts_with("id:")
+        || trimmed.starts_with("retry:")
+}
+
+fn first_sse_event_peek_status(buf: &[u8]) -> FirstEventPeekStatus {
+    let mut offset = 0;
+    while let Some(rel_nl) = buf[offset..].iter().position(|&b| b == b'\n') {
+        let line_end = offset + rel_nl;
+        let line_bytes = &buf[offset..line_end];
+        offset = line_end + 1;
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            return FirstEventPeekStatus::CompleteNonDataLine;
+        };
+        let trimmed = line.trim_end_matches('\r');
+        if is_sse_preamble_line(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("data:") {
+            return FirstEventPeekStatus::CompleteDataLine;
+        }
+        return FirstEventPeekStatus::CompleteNonDataLine;
+    }
+    if buf.len() >= MAX_FIRST_EVENT_PEEK_BYTES {
+        FirstEventPeekStatus::CompleteNonDataLine
+    } else {
+        FirstEventPeekStatus::NeedMore
+    }
+}
+
 /// If `chunk` begins with an SSE `data:` event whose payload carries an
-/// `error` object, return that object. Used by the bounded first-event peek
-/// in `proxy_streaming_request`: an engine that rejects a request at
-/// admission emits `data: {"error": {..., "code": 503}}` as the very first
-/// event of an otherwise well-formed HTTP 200 SSE stream.
+/// error (`{"error": ...}` or `{"object": "error", ...}`), return that error
+/// object. Used by the bounded first-event peek in `proxy_streaming_request`:
+/// an engine that rejects a request at admission emits
+/// `data: {"error": {..., "code": 503}}` as the very first event of an
+/// otherwise well-formed HTTP 200 SSE stream.
 pub(crate) fn first_sse_error_event(chunk: &[u8]) -> Option<serde_json::Value> {
     let text = std::str::from_utf8(chunk).ok()?;
     let first_data = text
         .lines()
         .map(str::trim_end)
-        .find(|line| !line.is_empty() && !line.starts_with(':'))?;
+        .find(|line| !is_sse_preamble_line(line))?;
     let payload = first_data.strip_prefix("data:")?.trim();
     let event: serde_json::Value = serde_json::from_str(payload).ok()?;
-    event.get("error").filter(|e| e.is_object()).cloned()
+    extract_json_error(&event)
 }
 
 /// True when an upstream error `message` describes a client media-URL fetch that
@@ -320,9 +412,7 @@ fn message_is_allowed_media_domain_error(message: &str) -> bool {
 #[derive(Clone)]
 pub struct UsageReporter {
     pub http_client: reqwest::Client,
-    /// cloud-api's base URL. Required over HTTP; the SQS transport does not
-    /// post to cloud-api and carries none.
-    pub cloud_api_url: Option<String>,
+    pub cloud_api_url: String,
     pub model_name: String,
     /// Shared infrastructure token for the service-token reporting path.
     /// Required: usage is reported only via `/v1/internal/usage`. cloud-api
@@ -333,20 +423,10 @@ pub struct UsageReporter {
     pub org_id: Option<String>,
     pub workspace_id: Option<String>,
     pub api_key_id: Option<String>,
-    /// The deployment's `discount_to_user` (`VLLM_PROXY_DISCOUNT_TO_USER`),
-    /// sent on every report so cloud-api bills the price the models document
-    /// publishes. `None` = list price, and the field is not sent.
-    pub discount_to_user: Option<f64>,
-    /// `model` label of the report metrics: `None` unless `model_name` is an
-    /// entry of a model list (`model_metrics.rs`).
-    pub model_label: crate::model_metrics::ModelLabel,
     /// Safe correlation context for logs and the Cloud API request. None of
     /// these values are emitted as metric labels.
     pub request_id: Option<String>,
     pub request_source: crate::auth::RequestSource,
-    /// The process's report delivery (`usage_report.rs`): the timeout, the
-    /// retries, the cap on reports in flight and the queue behind it.
-    pub delivery: Arc<crate::usage_report::UsageReportDelivery>,
 }
 
 impl UsageReporter {
@@ -359,15 +439,11 @@ impl UsageReporter {
         self.service_path_unavailable_reason().is_none()
     }
 
-    /// The usage token is what cloud-api's HTTP endpoint needs. The SQS
-    /// transport does not post to cloud-api and does not need it, so only the
-    /// HTTP transport checks it.
     fn service_path_unavailable_reason(&self) -> Option<UsageReportOutcome> {
-        if self.delivery.is_http()
-            && self
-                .cloud_api_usage_token
-                .as_deref()
-                .is_none_or(str::is_empty)
+        if self
+            .cloud_api_usage_token
+            .as_deref()
+            .is_none_or(str::is_empty)
         {
             Some(UsageReportOutcome::MissingUsageToken)
         } else if [&self.org_id, &self.workspace_id, &self.api_key_id]
@@ -384,11 +460,6 @@ impl UsageReporter {
 /// Terminal state of one direct-key usage-reporting flow. Values are bounded
 /// and intentionally exclude tenant or request identifiers, so they are safe
 /// as metric labels.
-///
-/// With retries (`usage_report.rs`) the HTTP and transport values are the
-/// outcome of the report's last attempt. `QueueFull` and `DeadlineExceeded`
-/// only occur with a cap on reports in flight or an overall deadline: the
-/// report was dropped before the billing API answered it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsageReportOutcome {
     Accepted,
@@ -403,48 +474,9 @@ pub(crate) enum UsageReportOutcome {
     InvalidBody,
     MissingBillableUsage,
     MissingResponseId,
-    QueueFull,
-    DeadlineExceeded,
-    /// SQS transport only (`usage_report/sqs_sender.rs`): throttled, retried.
-    SqsThrottled,
-    /// SQS transport only: access denied or credentials refused. Final.
-    SqsDenied,
-    /// SQS transport only: invalid parameter, missing queue or an unusable
-    /// body. Final.
-    SqsInvalid,
-    /// SQS transport only: a 5xx answer, retried.
-    Sqs5xx,
-    /// SQS transport only: credentials could not be had or were refused
-    /// (endpoint failure, expired, skewed or unknown to the service), retried
-    /// with fresh credentials.
-    SqsCredentials,
-    /// SQS transport only: an answer that names no known error, retried.
-    SqsUnknown,
 }
 
 impl UsageReportOutcome {
-    /// Whether an attempt that ended like this is worth another. The SQS
-    /// sender's answers are decided here; HTTP keeps its own rule
-    /// (`http_sender::retry_reason`), because a 429 and an unbuildable request
-    /// are told apart by the status and error, which these labels do not carry.
-    /// An outcome not listed is final: a new one is not retried until it is.
-    pub(crate) fn is_retryable(self) -> bool {
-        matches!(
-            self,
-            Self::Timeout
-                | Self::ConnectError
-                | Self::TransportError
-                | Self::Http5xx
-                | Self::SqsThrottled
-                | Self::SqsCredentials
-                // A freshly issued session can be briefly denied: retried
-                // with fresh credentials, and final once the attempts run out.
-                | Self::SqsDenied
-                | Self::SqsUnknown
-                | Self::Sqs5xx
-        )
-    }
-
     pub(crate) fn as_label(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
@@ -459,14 +491,6 @@ impl UsageReportOutcome {
             Self::InvalidBody => "invalid_body",
             Self::MissingBillableUsage => "missing_billable_usage",
             Self::MissingResponseId => "missing_response_id",
-            Self::QueueFull => "queue_full",
-            Self::DeadlineExceeded => "deadline_exceeded",
-            Self::SqsThrottled => "sqs_throttled",
-            Self::SqsDenied => "sqs_denied",
-            Self::SqsInvalid => "sqs_invalid",
-            Self::Sqs5xx => "sqs_5xx",
-            Self::SqsCredentials => "sqs_credentials",
-            Self::SqsUnknown => "sqs_unknown",
         }
     }
 }
@@ -494,7 +518,7 @@ pub(crate) fn classify_usage_request_error(error: &reqwest::Error) -> UsageRepor
 }
 
 /// Count a report's final outcome, with the duration of the request that
-/// decided it when there was one (the last attempt, with retries).
+/// decided it when there was one.
 pub(crate) fn record_usage_report_outcome(
     reporter: &UsageReporter,
     outcome: UsageReportOutcome,
@@ -508,23 +532,10 @@ pub(crate) fn record_usage_report_outcome(
             reporter.request_source.ingress_route.as_label(),
         ),
     ];
-    match reporter.model_label {
-        None => metrics::counter!("inference_proxy_usage_reports_total", &labels),
-        Some(model) => metrics::counter!(
-            "inference_proxy_usage_reports_total",
-            crate::model_metrics::with_model(&labels, model)
-        ),
-    }
-    .increment(1);
+    metrics::counter!("inference_proxy_usage_reports_total", &labels).increment(1);
     if let Some(duration) = duration {
-        match reporter.model_label {
-            None => metrics::histogram!("inference_proxy_usage_report_duration_seconds", &labels),
-            Some(model) => metrics::histogram!(
-                "inference_proxy_usage_report_duration_seconds",
-                crate::model_metrics::with_model(&labels, model)
-            ),
-        }
-        .record(duration.as_secs_f64());
+        metrics::histogram!("inference_proxy_usage_report_duration_seconds", &labels)
+            .record(duration.as_secs_f64());
     }
 }
 
@@ -586,63 +597,21 @@ pub fn make_usage_reporter(
     auth: &crate::auth::RequireAuth,
     state: &AppState,
 ) -> Option<UsageReporter> {
-    usage_reporter(
-        auth,
-        state,
-        &state.config.model_name,
-        state.config.discount_to_user,
-        None,
-    )
-}
-
-/// `make_usage_reporter` for a chat/completions request: usage is billed
-/// under the id of the model the request was served as, at that model's
-/// discount (the process's single model, or the list entry the body selected).
-pub fn make_usage_reporter_for(
-    auth: &crate::auth::RequireAuth,
-    state: &AppState,
-    model: &crate::model_list::ModelView<'_>,
-) -> Option<UsageReporter> {
-    usage_reporter(auth, state, model.id, model.discount_to_user, model.label)
-}
-
-/// Whether a reporter may exist: over HTTP the report is posted to cloud-api,
-/// so there must be its URL. The SQS transport sends to the queue and needs none.
-fn may_report(cloud_api_url: Option<&str>, is_http: bool) -> bool {
-    cloud_api_url.is_some() || !is_http
-}
-
-fn usage_reporter(
-    auth: &crate::auth::RequireAuth,
-    state: &AppState,
-    model_name: &str,
-    discount_to_user: Option<f64>,
-    model_label: crate::model_metrics::ModelLabel,
-) -> Option<UsageReporter> {
     // Gate: a reporter exists only for direct sk- requests. The key value
     // itself is no longer stored — usage is attributed via the identity fields
     // below, not the sk-.
     auth.cloud_api_key.as_ref()?;
-    let cloud_api_url = state.config.cloud_api_url.clone();
-    if !may_report(
-        cloud_api_url.as_deref(),
-        state.usage_report_delivery.is_http(),
-    ) {
-        return None;
-    }
+    let cloud_api_url = state.config.cloud_api_url.clone()?;
     Some(UsageReporter {
         http_client: state.http_client.clone(),
         cloud_api_url,
-        model_name: model_name.to_string(),
+        model_name: state.config.model_name.clone(),
         cloud_api_usage_token: state.config.cloud_api_usage_token.clone(),
         org_id: auth.org_id.clone(),
         workspace_id: auth.workspace_id.clone(),
         api_key_id: auth.api_key_id.clone(),
-        discount_to_user,
-        model_label,
         request_id: auth.request_id.clone(),
         request_source: auth.request_source,
-        delivery: state.usage_report_delivery.clone(),
     })
 }
 
@@ -726,18 +695,25 @@ pub(crate) fn build_usage_body(
             }))
         }
         UsageType::AudioTranscription => {
-            if response_data
-                .pointer("/usage/type")
-                .and_then(|v| v.as_str())
-                != Some("duration")
-            {
+            // JSON responses carry usage.seconds; verbose JSON carries the
+            // input duration at the top level, sometimes as a string.
+            let seconds = match response_data.get("usage") {
+                Some(usage) if usage.get("type").and_then(|v| v.as_str()) == Some("duration") => {
+                    usage.get("seconds")?.as_f64()?
+                }
+                Some(_) => return None,
+                None => {
+                    let duration = response_data.get("duration")?;
+                    duration.as_f64().or_else(|| {
+                        duration
+                            .as_str()
+                            .and_then(|value| value.parse::<f64>().ok())
+                    })?
+                }
+            };
+            if !seconds.is_finite() || seconds <= 0.0 || seconds.ceil() > i32::MAX as f64 {
                 return None;
             }
-            let seconds = response_data
-                .pointer("/usage/seconds")
-                .and_then(|v| v.as_f64())
-                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                .filter(|seconds| seconds.ceil() <= i32::MAX as f64)?;
             Some(serde_json::json!({
                 "type": "audio_transcription",
                 "model": model_name,
@@ -752,6 +728,11 @@ pub(crate) fn build_usage_body(
 // namespace. The usage endpoint derives its stored inference_id from `id`.
 const EXTERNAL_USAGE_ID_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314);
+
+/// The `inference-id` cloud-api stores for a usage report with this `id`.
+pub(crate) fn inference_id_for(id: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&EXTERNAL_USAGE_ID_NAMESPACE, id.as_bytes())
+}
 
 pub(crate) fn prepare_direct_usage(
     response_data: &serde_json::Value,
@@ -776,34 +757,7 @@ pub(crate) fn prepare_direct_usage(
             error_type: "upstream_usage_missing".into(),
         });
     };
-    Ok(Some((
-        uuid::Uuid::new_v5(&EXTERNAL_USAGE_ID_NAMESPACE, id.as_bytes()),
-        usage_body,
-    )))
-}
-
-/// Signed-text canonical form: `<model>:<sha256 hex of request body>:<sha256 hex of response body>`.
-/// The digests are of the exact bytes received and the exact bytes sent.
-pub(crate) fn provider_tee_signed_text(
-    model: &str,
-    request_sha256: &str,
-    response_sha256: &str,
-) -> String {
-    format!("{model}:{request_sha256}:{response_sha256}")
-}
-
-/// Chat completions always carry `inference-id`. When usage reporting did
-/// not already set one, this is a fresh UUIDv4.
-pub(crate) fn ensure_chat_inference_id(mut response: Response) -> Response {
-    if response.headers().get("inference-id").is_none() {
-        let id = uuid::Uuid::new_v4();
-        response.headers_mut().insert(
-            "inference-id",
-            axum::http::HeaderValue::from_str(&id.to_string())
-                .expect("UUID contains only header-safe ASCII"),
-        );
-    }
-    response
+    Ok(Some((inference_id_for(id), usage_body)))
 }
 
 pub(crate) fn add_direct_inference_id(response: &mut Response, inference_id: Option<uuid::Uuid>) {
@@ -840,7 +794,7 @@ pub(crate) fn direct_stream_billing_id(
         return Ok(None);
     }
     let billing_id = format!("stream-{}", uuid::Uuid::new_v4().simple());
-    let inference_id = uuid::Uuid::new_v5(&EXTERNAL_USAGE_ID_NAMESPACE, billing_id.as_bytes());
+    let inference_id = inference_id_for(&billing_id);
     Ok(Some((billing_id, inference_id)))
 }
 
@@ -1007,8 +961,7 @@ pub(crate) fn report_stream_usage_on_finalize(
 
 /// Complete a usage event for cloud-api's `/v1/internal/usage`: the subject
 /// identity it attributes the usage to (`organization_id`, `workspace_id`,
-/// `api_key_id`) and, when the deployment has one, the top-level
-/// `discount_to_user` it bills at, the same value `/v1/models` publishes.
+/// `api_key_id`).
 /// Pure (no I/O) so it can be unit-tested. `spawn_usage_report` calls it only
 /// after `service_path_unavailable_reason` confirmed all three identity fields
 /// are present. A body that is not a JSON object is left untouched and its
@@ -1035,12 +988,6 @@ pub(crate) fn complete_usage_body(
             map.insert(field.to_string(), serde_json::Value::String(value.clone()));
         }
     }
-    if let Some(discount) = reporter.discount_to_user {
-        map.insert(
-            "discount_to_user".to_string(),
-            serde_json::Value::from(discount),
-        );
-    }
     Ok(())
 }
 
@@ -1050,9 +997,9 @@ pub(crate) fn complete_usage_body(
 /// unavailable (missing usage token or identity fields) we log an error and
 /// skip — never post to the deleted endpoint.
 ///
-/// The report is checked and completed here and then handed to the process's
-/// `UsageReportDelivery`, which sends it off the request path: once, with a
-/// 5 second timeout, unless `VLLM_PROXY_USAGE_REPORT_*` says otherwise.
+/// The report is checked and completed here and then handed to
+/// `usage_report::submit`, which sends it off the request path: once, with a
+/// 5 second timeout.
 pub(crate) fn spawn_usage_report(reporter: &UsageReporter, mut body: serde_json::Value) {
     if let Some(outcome) = reporter.service_path_unavailable_reason() {
         record_usage_report_outcome(reporter, outcome, None);
@@ -1079,7 +1026,7 @@ pub(crate) fn spawn_usage_report(reporter: &UsageReporter, mut body: serde_json:
     }
 
     // Add the subject identity cloud-api's `/v1/internal/usage` handler
-    // attributes the usage to, and the configured discount.
+    // attributes the usage to.
     if let Err(body_kind) = complete_usage_body(reporter, &mut body) {
         record_usage_report_outcome(reporter, UsageReportOutcome::InvalidBody, None);
         // Today every call site builds the body via `serde_json::json!({…})`
@@ -1101,7 +1048,6 @@ pub(crate) fn spawn_usage_report(reporter: &UsageReporter, mut body: serde_json:
         return;
     }
 
-    // Serialized once: a retry sends exactly the bytes of the first attempt.
     let payload = match serde_json::to_vec(&body) {
         Ok(payload) => bytes::Bytes::from(payload),
         Err(_error) => {
@@ -1119,10 +1065,8 @@ pub(crate) fn spawn_usage_report(reporter: &UsageReporter, mut body: serde_json:
             return;
         }
     };
-    reporter.delivery.submit(crate::usage_report::Job {
+    crate::usage_report::submit(crate::usage_report::Job {
         body: payload,
-        completed_at: std::time::Instant::now(),
-        emitted_at: std::time::SystemTime::now(),
         reporter: reporter.clone(),
     });
 }
@@ -1135,18 +1079,11 @@ pub struct ProxyOpts {
     pub id_prefix: String,
     /// Model name included in the signed text.
     pub model_name: String,
-    /// `model` label of the completed-request metrics: `None` unless
-    /// `model_name` is an entry of a model list (`model_metrics.rs`).
-    pub model_label: crate::model_metrics::ModelLabel,
-    /// Gateway list mode: what a stream that fails after its 200 is counted
-    /// under (`model_metrics::count_stream_error`). `None` for a process that
-    /// serves one model and on every route but chat/completions.
-    pub model_request: Option<crate::model_metrics::ModelRequest>,
     /// If set, report usage to the cloud API after a successful response.
     pub usage_reporter: Option<UsageReporter>,
     /// What kind of usage to extract from the response.
     pub usage_type: UsageType,
-    /// Pre-computed SHA-256 hex hash of the original request body.
+    /// Pre-computed receipt digest of the original request body.
     /// When set, this hash is used in the signature instead of hashing the
     /// (possibly decrypted/modified) body that is forwarded to the backend.
     /// This matches the Python proxy behavior where signatures cover the
@@ -1156,6 +1093,13 @@ pub struct ProxyOpts {
     pub response_transform: Option<crate::encryption::ResponseTransform>,
     /// Applied to each SSE chunk JSON before forwarding to client.
     pub chunk_transform: Option<crate::encryption::ChunkTransform>,
+    /// Optional terminal SSE event builder emitted immediately before `[DONE]`
+    /// (used by E2EE v4 to emit the authenticated `encrypted_end` frame).
+    pub stream_end_transform: Option<crate::encryption::StreamEndTransform>,
+    /// Optional active E2EE session handle used to commit replay nonces at
+    /// dispatch / generation boundaries so post-generation errors never release
+    /// a consumed nonce.
+    pub replay_enc: Option<crate::encryption::ActiveEncryption>,
     /// RAII guard for backend connection tracking. For streaming requests,
     /// this is moved into the spawned task so active_conns stays incremented
     /// for the full duration of the stream (not just until the handler returns).
@@ -1164,16 +1108,8 @@ pub struct ProxyOpts {
     /// watchdog. Kept per-request so routes can apply the configured value to
     /// both native streaming and internally reassembled JSON requests.
     pub stream_idle_timeout_secs: u64,
-    /// Emit `: keep-alive` SSE comments to the client whenever the upstream
-    /// stream has been silent for this many seconds (0 = off). Comments are
-    /// not part of the signed/hashed response bytes.
-    pub sse_keepalive_secs: u64,
     /// See `Config::map_queue_full_to_429`.
     pub map_queue_full_to_429: bool,
-    /// See `Config::stream_error_peek_ms` (streaming requests only).
-    pub stream_error_peek_ms: u64,
-    /// See `Config::stream_commit_ms` (streaming requests only).
-    pub stream_commit_ms: u64,
     /// Shape of the reassembled response when forwarding an SSE stream as
     /// a non-streaming JSON body. Defaults to `ChatCompletion`; the
     /// `/v1/completions` route sets this to `TextCompletion`.
@@ -1187,130 +1123,23 @@ pub struct ProxyOpts {
     /// Optional vLLM data-parallel engine rank. Chat routes derive this from a
     /// stable conversation prefix when `VLLM_DATA_PARALLEL_SIZE` is configured.
     pub upstream_data_parallel_rank: Option<usize>,
-    /// Lane admission permit (gateway mode, `admission.rs`). Holds one budget
-    /// slot until the response is complete; the streaming path moves it into
-    /// the pump task next to `backend_guard`. `None` when admission is off.
-    pub admission: Option<crate::admission::Permit>,
     /// Retry once on another healthy backend when the connection to the
     /// chosen one fails before anything was sent (`VLLM_BACKEND_CONNECT_FAILOVER`).
     pub connect_failover: Option<ConnectFailover>,
-    /// Deadline for the upstream's first event (gateway mode,
-    /// `VLLM_PROXY_FIRST_TOKEN_DEADLINE_MS`). `Some` replaces the commit
-    /// window for this streaming request: the handler waits for the upstream
-    /// verdict until the deadline and refuses with 429 rather than commit a
-    /// 200 the caller is about to cancel. `None` everywhere else.
-    pub first_token_deadline: Option<FirstTokenDeadline>,
 }
 
-/// A streaming request's first-token deadline, built once per request by the
-/// route (`proxy::first_token_deadline`).
-#[derive(Clone, Copy, Debug)]
-pub struct FirstTokenDeadline {
-    /// Arrival at the proxy, so authentication and pre-dispatch validation
-    /// count against the deadline (`RequestStart`). A connection fail-over
-    /// does not restart it: the caller's clock does not restart either.
-    pub started_at: std::time::Instant,
-    /// The computed budget: base + slope × estimated prompt tokens.
-    pub budget: std::time::Duration,
-    /// The estimate the budget was computed from, for the refusal log line.
-    pub estimated_tokens: u64,
-    /// `Retry-After` value on the refusal.
-    pub retry_after_secs: u64,
-    /// `model` label of the refusal counter (`model_metrics.rs`).
-    pub model: crate::model_metrics::ModelLabel,
-}
-
-impl FirstTokenDeadline {
-    /// What is left of the budget, or `None` once it has passed.
-    fn remaining(&self) -> Option<std::time::Duration> {
-        self.budget.checked_sub(self.started_at.elapsed())
+impl ProxyOpts {
+    fn take_request_digest(&mut self, body: &[u8]) -> String {
+        self.request_hash.take().unwrap_or_else(|| {
+            let mut hash = self.receipt_signer().body_hasher();
+            hash.update(body);
+            hash.finish()
+        })
     }
 
-    fn expired(&self) -> bool {
-        self.remaining().is_none()
+    fn receipt_signer(&self) -> crate::signing::ReceiptSigner {
+        crate::encryption::receipt_signer(&self.signing, self.replay_enc.as_ref())
     }
-
-    /// The 429 the caller gets instead of a 200 it would have cancelled.
-    fn refusal(&self) -> AppError {
-        crate::model_metrics::model_counter!(self.model, "first_token_deadline_refusals_total")
-            .increment(1);
-        info!(
-            model = self.model,
-            deadline_ms = self.budget.as_millis() as u64,
-            waited_ms = self.started_at.elapsed().as_millis() as u64,
-            estimated_tokens = self.estimated_tokens,
-            "First-token deadline passed, refusing"
-        );
-        AppError::Overloaded {
-            reason: "first_token_deadline",
-            retry_after_secs: self.retry_after_secs,
-        }
-    }
-}
-
-/// Settle a first-token deadline that has just passed against a verdict the
-/// streaming task may be handing over at that very moment, and say which one
-/// won: `Some(verdict)` means the upstream did (the task is past its hand-off
-/// and already pumping the stream, so the request is served), `None` means the
-/// request is refused.
-///
-/// The closing of the channel is what makes the election atomic — the timeout
-/// alone is not enough, because the task's `send` can still succeed between
-/// the receiver's last poll and the handler giving up. After `close()` every
-/// `send` fails, and `try_recv` still returns a value sent before it. The flag
-/// is stored first so a failing `send` always observes it: the task then drops
-/// the upstream attempt instead of reading the drop as a client disconnect.
-///
-/// The flag needs its own fence: `close()` publishes with a relaxed store, so
-/// seeing the channel closed is not on its own an acquire of the store above
-/// it. Both sides fence (`deadline_refused` on the task side), which orders
-/// the two in the global `SeqCst` order whatever the target.
-fn elect_over_deadline(
-    start_rx: &mut tokio::sync::oneshot::Receiver<Result<(), AppError>>,
-    refused: &std::sync::atomic::AtomicBool,
-) -> Option<Result<(), AppError>> {
-    refused.store(true, std::sync::atomic::Ordering::SeqCst);
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    start_rx.close();
-    start_rx.try_recv().ok()
-}
-
-/// Whether the handler gave up on this request's first-token deadline. The
-/// fence is the other half of `elect_over_deadline`'s.
-fn deadline_refused(refused: &std::sync::atomic::AtomicBool) -> bool {
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    refused.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// The first-token deadline for a chat/completions request, or `None` when it
-/// does not get one: the feature is off, the request is not a stream, or its
-/// computed deadline is above the cap (those keep the commit window and the
-/// keep-alives). `estimate` is the request's input estimate, already computed
-/// for the tier decision. The deadline itself is a stream timing of the
-/// process; `model` supplies the lane whose `Retry-After` the refusal carries.
-pub fn first_token_deadline(
-    state: &AppState,
-    model: &crate::model_list::ModelView<'_>,
-    started_at: std::time::Instant,
-    estimate: Option<crate::context_tier::Estimate>,
-    is_stream: bool,
-) -> Option<FirstTokenDeadline> {
-    if !is_stream {
-        return None;
-    }
-    let estimated_tokens = estimate?.tokens();
-    Some(FirstTokenDeadline {
-        started_at,
-        budget: state.config.first_token_deadline(estimated_tokens)?,
-        estimated_tokens,
-        // Same wait the lane's own refusals advertise; the engine's queue
-        // drains in seconds.
-        retry_after_secs: model
-            .admission
-            .config()
-            .map_or(2, |config| config.retry_after.as_secs().max(1)),
-        model: model.label,
-    })
 }
 
 /// Where a chat/completions request may be re-sent when the connection to
@@ -1321,17 +1150,6 @@ pub struct ConnectFailover {
     pub path: &'static str,
     /// Index of the backend the request is currently placed on.
     pub index: usize,
-    /// Context tier the replacement must belong to (`None` = the whole pool,
-    /// see `context_tier.rs`).
-    pub tier: Option<crate::context_tier::ContextTier>,
-    /// `Config::backend_tier_strict`: whether `tier` is re-resolved
-    /// (`context_tier::recheck_restriction`) to `None` once it empties, or
-    /// stays pinned so an empty tier is refused instead.
-    pub strict: bool,
-    /// `Config::admission_retry_after_secs`: `Retry-After` for the 503
-    /// `AppError::tier_unavailable` refusal below, when admission is off and
-    /// there is no `Permit` to carry it instead.
-    pub retry_after_secs: u64,
     /// `Config::backend_max_inflight`: the replacement is bound like the
     /// first placement.
     pub max_conns: Option<u32>,
@@ -1341,6 +1159,10 @@ pub struct ConnectFailover {
         crate::backend_affinity::ConversationKey,
     )>,
 }
+
+/// `Retry-After` when a connection fail-over finds every other healthy
+/// backend at its bound.
+const FAILOVER_REFUSAL_RETRY_AFTER_SECS: u64 = 2;
 
 fn build_upstream_request(
     client: &reqwest::Client,
@@ -1411,148 +1233,48 @@ async fn send_upstream(
     endpoint: &'static str,
 ) -> Result<reqwest::Response, AppError> {
     let upstream_start = std::time::Instant::now();
-    // The lane's time-to-first-token clock starts here. The engine sends the
-    // SSE response headers only once it has something to say, so measuring
-    // from the response would skip exactly the wait we care about: queueing
-    // and prefill. Idempotent, so a fail-over keeps the original start.
-    if let Some(permit) = opts.admission.as_ref() {
-        permit.mark_dispatched();
-    }
     let first = build_upstream_request(client, url, body.clone(), opts)
         .send()
         .await;
     let response = match first {
         Ok(response) => response,
         Err(error) if error.is_connect() && opts.connect_failover.is_some() => {
-            let (pool, path, failed, tier, strict, retry_after_secs, max_conns, affinity) = {
+            let (pool, path, failed, max_conns, affinity) = {
                 let failover = opts.connect_failover.as_ref().expect("checked above");
                 (
                     failover.pool.clone(),
                     failover.path,
                     failover.index,
-                    failover.tier,
-                    failover.strict,
-                    failover.retry_after_secs,
                     failover.max_conns,
                     failover.affinity.clone(),
                 )
             };
             mark_backend_unreachable(&pool, failed);
-            // The host is out of rotation either way, but a connection that
-            // failed after the request's first-token deadline is not retried
-            // elsewhere: the handler has refused it, or is about to, so the
-            // retry would only make another engine work for nobody.
-            if opts
-                .first_token_deadline
-                .is_some_and(|deadline| deadline.expired())
-            {
-                return Err(terminal_transport_error(error, opts.admission.as_ref()));
-            }
-            // The failed host may have been its tier's last one: re-resolve
-            // the restriction now that it is out of the rotation, so the
-            // request falls back to the other tier instead of being refused
-            // (non-strict). Strict mode never lifts it (see
-            // `recheck_restriction`); the check below refuses instead.
-            let tier =
-                tier.and_then(|tier| crate::context_tier::recheck_restriction(&pool, tier, strict));
-            // Re-resolve destination limits after failure. Borrowing keeps
-            // configured host counts; legacy mode follows healthy counts.
-            let limits = opts
-                .admission
-                .as_ref()
-                .and_then(|permit| permit.backend_limits(&pool));
-            let next = {
-                let avoid = |index: usize| {
-                    opts.admission
-                        .as_ref()
-                        .is_some_and(|permit| permit.backend_saturated(index))
-                };
-                let engine = |index: usize| opts.admission.as_ref().and_then(|p| p.engine(index));
-                let policy = crate::backend_pool::Policy {
-                    max_conns,
-                    max_conns_by_backend: limits.as_deref(),
-                    requested_tier: opts.admission.as_ref().map(|p| p.requested_tier()),
-                    avoid: &avoid,
-                    engine: &engine,
-                    tier,
-                    hold_pin_at_limit: false,
-                };
-                pool.select_excluding(failed, &policy)
-            };
-            let Some(next) = next else {
-                // Strict mode kept `tier` pinned above even though it is now
-                // empty: a healthy host elsewhere in the pool is not
-                // somewhere this request may go. Refuse deterministically
-                // rather than falling through to the generic host-share or
-                // exhausted cases below, which would either misreport the
-                // reason or (admission off) return a 502 that counts against
-                // upstream uptime the way a 429/503 does not.
-                //
-                // Gated on `strict` explicitly, not just on `tier` being
-                // `Some`: non-strict already lifts `tier` to `None` above
-                // whenever `recheck_restriction` saw the tier empty, but a
-                // concurrent request can empty it again between that check
-                // and `select_excluding` above, which would otherwise trip
-                // this block in non-strict mode too and refuse instead of
-                // falling through to the pre-existing host-share/exhausted
-                // handling below.
-                if strict && tier.is_some_and(|t| pool.healthy_count_in(Some(t)) == 0) {
-                    crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "refused")
+            let policy = crate::backend_pool::Policy { max_conns };
+            let Some(next) = pool.select_excluding(failed, &policy) else {
+                if pool.has_healthy_other_than(failed) && max_conns.is_some() {
+                    // Pool proxy bounded per backend (`VLLM_BACKEND_MAX_INFLIGHT`)
+                    // and every other healthy backend is at the bound: a 429,
+                    // as when the first placement finds all of them full, not
+                    // a 502 that counts against upstream uptime.
+                    metrics::counter!("backend_failover_total", "outcome" => "refused")
                         .increment(1);
-                    warn!(
-                        tier = tier.map_or("none", crate::context_tier::ContextTier::as_str),
-                        backend = %sanitized_upstream_url_for_logs(url),
-                        "Context tier has no healthy backend after fail-over, refusing"
-                    );
-                    return Err(match opts.admission.as_ref() {
-                        Some(permit) => {
-                            permit.abandon();
-                            AppError::from(permit.reject_tier_unavailable())
-                        }
-                        None => AppError::tier_unavailable(retry_after_secs),
+                    metrics::counter!("admission_rejections_total", "reason" => "host_share")
+                        .increment(1);
+                    return Err(AppError::Overloaded {
+                        reason: "host_share",
+                        retry_after_secs: FAILOVER_REFUSAL_RETRY_AFTER_SECS,
                     });
                 }
-                if pool.has_healthy_other_than(failed) {
-                    if let Some(permit) = opts.admission.as_ref() {
-                        // Somewhere to go, but every candidate is at its share
-                        // or steered around: that is admission, not an outage.
-                        // Nothing waited on an engine here either.
-                        permit.abandon();
-                        return Err(AppError::from(permit.reject_host_share()));
-                    }
-                    if max_conns.is_some() {
-                        // Pool proxy bounded per backend (`VLLM_BACKEND_MAX_INFLIGHT`)
-                        // and every other healthy backend is at the bound: the
-                        // same 429 the first placement gives when all are full,
-                        // not a 502 that counts against upstream uptime.
-                        crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "refused")
-                            .increment(1);
-                        crate::model_metrics::model_counter!(pool.model(), "admission_rejections_total", "reason" => "host_share")
-                            .increment(1);
-                        return Err(AppError::Overloaded {
-                            reason: "host_share",
-                            retry_after_secs,
-                        });
-                    }
-                }
-                crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "exhausted").increment(1);
+                metrics::counter!("backend_failover_total", "outcome" => "exhausted").increment(1);
                 warn!(
                     backend = %sanitized_upstream_url_for_logs(url),
                     error_kind = "connect",
                     "Backend unreachable and no other healthy backend to fail over to"
                 );
-                abandon_without_dispatch(opts.admission.as_ref());
                 return Err(upstream_unreachable());
             };
-            if next.backend.tier == crate::context_tier::ContextTier::Base {
-                if let Some(permit) = opts.admission.as_ref() {
-                    if let Err(rejected) = permit.count_as_base() {
-                        permit.abandon();
-                        return Err(AppError::from(rejected));
-                    }
-                }
-            }
-            crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "retried").increment(1);
+            metrics::counter!("backend_failover_total", "outcome" => "retried").increment(1);
             warn!(
                 failed_backend = %sanitized_upstream_url_for_logs(url),
                 next_backend = %sanitized_upstream_url_for_logs(&next.backend.base_url),
@@ -1562,9 +1284,6 @@ async fn send_upstream(
             *url = next.backend.url(path);
             if let Some(failover) = opts.connect_failover.as_mut() {
                 failover.index = next.index;
-            }
-            if let Some(permit) = opts.admission.as_ref() {
-                permit.attach_backend(next.index);
             }
             opts.backend_guard = Some(next.guard);
             match build_upstream_request(client, url, body, opts).send().await {
@@ -1577,70 +1296,37 @@ async fn send_upstream(
                 }
                 Err(error) if error.is_connect() => {
                     mark_backend_unreachable(&pool, next.index);
-                    crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "exhausted")
+                    metrics::counter!("backend_failover_total", "outcome" => "exhausted")
                         .increment(1);
                     warn!(
                         backend = %sanitized_upstream_url_for_logs(url),
                         error_kind = "connect",
                         "Fail-over backend unreachable too"
                     );
-                    abandon_without_dispatch(opts.admission.as_ref());
                     return Err(upstream_unreachable());
                 }
-                Err(error) => return Err(terminal_transport_error(error, opts.admission.as_ref())),
+                Err(error) => {
+                    if !error.is_connect() {
+                        if let Some(ref enc) = opts.replay_enc {
+                            enc.commit_replay();
+                        }
+                    }
+                    return Err(transport_error(error));
+                }
             }
         }
-        Err(error) => return Err(terminal_transport_error(error, opts.admission.as_ref())),
+        Err(error) => {
+            if !error.is_connect() {
+                if let Some(ref enc) = opts.replay_enc {
+                    enc.commit_replay();
+                }
+            }
+            return Err(transport_error(error));
+        }
     };
     metrics::histogram!("upstream_request_duration_seconds", "endpoint" => endpoint)
         .record(upstream_start.elapsed().as_secs_f64());
     Ok(response)
-}
-
-/// A connection that was never established means the request did not wait on
-/// an engine: no time-to-first-token observation for it.
-fn abandon_without_dispatch(permit: Option<&crate::admission::Permit>) {
-    if let Some(permit) = permit {
-        permit.abandon();
-    }
-}
-
-/// Classify a transport failure and keep the admission observation honest: a
-/// connect failure is not a wait on an engine, a timeout is.
-fn terminal_transport_error(
-    error: reqwest::Error,
-    permit: Option<&crate::admission::Permit>,
-) -> AppError {
-    if error.is_connect() {
-        abandon_without_dispatch(permit);
-    }
-    transport_error(error)
-}
-
-/// The engine answered a lane request with an error instead of generating:
-/// no TTFT observation for it, and an admission rejection (queue full,
-/// priority abort) tells the admission controller which backend is saturated.
-/// A 429 whose parsed error type is exactly `overloaded` (the shape of
-/// `AppError::Overloaded`, which a CVM proxy answers with when it is full)
-/// counts as one too. `status` and `error_type` are `None` for an SSE error
-/// event, which has no HTTP status of its own.
-fn note_engine_error(
-    permit: Option<&crate::admission::Permit>,
-    message: Option<&str>,
-    status: Option<u16>,
-    error_type: Option<&str>,
-) {
-    let Some(permit) = permit else {
-        return;
-    };
-    permit.abandon();
-    if message.is_some_and(message_is_queue_full) || is_overloaded_rejection(status, error_type) {
-        permit.observe_backpressure();
-    }
-}
-
-fn is_overloaded_rejection(status: Option<u16>, error_type: Option<&str>) -> bool {
-    status == Some(429) && error_type == Some("overloaded")
 }
 
 /// Apply upstream tracing headers to a `reqwest::RequestBuilder`. No-op when
@@ -1756,7 +1442,6 @@ pub(crate) fn tenant_context_label(tracing_ids: Option<&TracingIds>) -> &'static
 }
 
 fn record_completed_request_metrics(
-    model_label: crate::model_metrics::ModelLabel,
     labels: RequestMetricLabels,
     input_tokens: i64,
     total_duration_ms: u128,
@@ -1770,24 +1455,12 @@ fn record_completed_request_metrics(
         ("caller", labels.caller),
         ("mode", mode),
     ];
-    let Some(model) = model_label else {
-        metrics::counter!("inference_proxy_completed_requests_total", &common_labels).increment(1);
-        metrics::counter!("inference_proxy_input_tokens_total", &common_labels)
-            .increment(input_tokens.max(0) as u64);
-        metrics::histogram!("inference_proxy_input_tokens", &common_labels)
-            .record(input_tokens.max(0) as f64);
-        metrics::histogram!("inference_proxy_request_duration_seconds", &common_labels)
-            .record(total_duration_ms as f64 / 1_000.0);
-        return;
-    };
-    // One entry of a model list: the same series, told apart by `model`.
-    let labels = crate::model_metrics::with_model(&common_labels, model);
-    metrics::counter!("inference_proxy_completed_requests_total", labels.clone()).increment(1);
-    metrics::counter!("inference_proxy_input_tokens_total", labels.clone())
+    metrics::counter!("inference_proxy_completed_requests_total", &common_labels).increment(1);
+    metrics::counter!("inference_proxy_input_tokens_total", &common_labels)
         .increment(input_tokens.max(0) as u64);
-    metrics::histogram!("inference_proxy_input_tokens", labels.clone())
+    metrics::histogram!("inference_proxy_input_tokens", &common_labels)
         .record(input_tokens.max(0) as f64);
-    metrics::histogram!("inference_proxy_request_duration_seconds", labels)
+    metrics::histogram!("inference_proxy_request_duration_seconds", &common_labels)
         .record(total_duration_ms as f64 / 1_000.0);
 }
 
@@ -1795,31 +1468,6 @@ fn record_completed_request_metrics(
 /// metric dimensions. Verified tenant IDs remain structured-log fields and
 /// are never copied into metric labels.
 pub(crate) fn record_completed_request(
-    tracing_ids: Option<&TracingIds>,
-    model_name: &str,
-    response_id: &str,
-    input_tokens: i64,
-    output_tokens: i64,
-    total_duration: std::time::Duration,
-    mode: &'static str,
-) {
-    record_completed_request_for(
-        None,
-        tracing_ids,
-        model_name,
-        response_id,
-        input_tokens,
-        output_tokens,
-        total_duration,
-        mode,
-    );
-}
-
-/// `record_completed_request` with the `model` label of the metrics
-/// (`ProxyOpts::model_label`): `None` everywhere but in a model list.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_completed_request_for(
-    model_label: crate::model_metrics::ModelLabel,
     tracing_ids: Option<&TracingIds>,
     model_name: &str,
     _response_id: &str,
@@ -1843,7 +1491,7 @@ pub(crate) fn record_completed_request_for(
         None => ("", "", ""),
     };
     let upstream_request_id = tracing_ids.and_then(TracingIds::upstream_request_id_for_logs);
-    record_completed_request_metrics(model_label, source_labels, input_tokens, total_ms, mode);
+    record_completed_request_metrics(source_labels, input_tokens, total_ms, mode);
     info!(
         request_id = %request_id,
         org_id = %org_id,
@@ -1899,20 +1547,23 @@ async fn proxy_json_request_inner(
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
     // Hash the ORIGINAL request body for signing (before we inject stream: true).
-    let request_sha256 = opts
-        .request_hash
-        .take()
-        .unwrap_or_else(|| hex::encode(Sha256::digest(&request_body)));
+    let request_digest = opts.take_request_digest(&request_body);
 
-    // Inject stream: true and stream_options.include_usage into the body.
-    let streaming_body = inject_streaming(&request_body)?;
+    // Inject stream: true and stream_options.include_usage only for completion
+    // endpoints (chat/text). Non-completion JSON routes (embeddings, rerank,
+    // score, image generation) must be forwarded as native JSON.
+    let forward_body = if matches!(opts.usage_type, UsageType::ChatCompletion) {
+        inject_streaming(&request_body)?
+    } else {
+        request_body
+    };
 
     let upstream_start = std::time::Instant::now();
     let mut url = url.to_string();
     let response = send_upstream(
         client,
         &mut url,
-        Bytes::from(streaming_body),
+        Bytes::from(forward_body),
         &mut opts,
         "json_via_stream",
     )
@@ -1922,18 +1573,15 @@ async fn proxy_json_request_inner(
     if !status.is_success() {
         let body = response.bytes().await.unwrap_or_else(|_| Bytes::from("{}"));
         let info = log_upstream_error(status, &url, &body, opts.tracing_ids.as_ref());
-        note_engine_error(
-            opts.admission.as_ref(),
-            info.as_ref().map(|i| i.message.as_str()),
-            Some(status.as_u16()),
-            info.as_ref().map(|i| i.error_type.as_str()),
-        );
+        let effective =
+            effective_error_status(status.as_u16(), info.as_ref(), opts.map_queue_full_to_429);
+        if !is_pre_execution_upstream_status(effective) {
+            if let Some(ref enc) = opts.replay_enc {
+                enc.commit_replay();
+            }
+        }
         return Err(AppError::Upstream {
-            status: effective_error_status(
-                status.as_u16(),
-                info.as_ref(),
-                opts.map_queue_full_to_429,
-            ),
+            status: effective,
             body,
         });
     }
@@ -1942,17 +1590,14 @@ async fn proxy_json_request_inner(
     // stream: true and return a plain JSON response (e.g. non-chat endpoints
     // routed here, or backends that don't support streaming). In that case,
     // fall back to the original non-streaming flow.
-    let is_sse = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.contains("text/event-stream"))
-        .unwrap_or(false);
+    let is_sse = content_type_is_event_stream(response.headers());
 
     let mut response_data = if is_sse {
         // Consume the SSE stream and reassemble into a non-streaming response.
         let mut assembler = StreamingResponseAssembler::new(opts.response_shape);
         let mut stream_parser = SseParser::new();
+        stream_parser.stop_at_done = opts.replay_enc.as_ref().is_some_and(|enc| enc.is_v4());
+        assembler.stop_at_done = stream_parser.stop_at_done;
         {
             use futures_util::StreamExt;
             let mut byte_stream = std::pin::pin!(response.bytes_stream());
@@ -1989,6 +1634,9 @@ async fn proxy_json_request_inner(
                                 timeout_secs = opts.stream_idle_timeout_secs,
                                 "Upstream SSE stream exceeded the idle timeout"
                             );
+                            if let Some(ref enc) = opts.replay_enc {
+                                enc.commit_replay();
+                            }
                             return Err(AppError::UpstreamParsed {
                                 status: StatusCode::GATEWAY_TIMEOUT,
                                 message: "Upstream response stream timed out".to_string(),
@@ -2001,6 +1649,9 @@ async fn proxy_json_request_inner(
                     break;
                 };
                 let chunk = chunk.map_err(|e| {
+                    if let Some(ref enc) = opts.replay_enc {
+                        enc.commit_replay();
+                    }
                     if e.is_timeout() {
                         AppError::UpstreamParsed {
                             status: StatusCode::GATEWAY_TIMEOUT,
@@ -2012,20 +1663,15 @@ async fn proxy_json_request_inner(
                     }
                 })?;
                 received_upstream_progress |= stream_parser.process_chunk(&chunk);
-                if let Some(error) = stream_parser.take_error_event() {
-                    note_engine_error(
-                        opts.admission.as_ref(),
-                        error.get("message").and_then(|m| m.as_str()),
-                        None,
-                        None,
-                    );
-                }
                 if stream_parser.seen_generation_output {
-                    if let Some(permit) = opts.admission.as_ref() {
-                        permit.observe_generation_started();
+                    if let Some(ref enc) = opts.replay_enc {
+                        enc.commit_replay();
                     }
                 }
                 assembler.process_chunk(&chunk);
+                if stream_parser.stop_at_done && stream_parser.seen_done {
+                    break;
+                }
             }
         }
         stream_parser.finish();
@@ -2048,25 +1694,42 @@ async fn proxy_json_request_inner(
                 .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
             let info =
                 log_upstream_error(reqwest_status, &url, &body_bytes, opts.tracing_ids.as_ref());
-            note_engine_error(
-                opts.admission.as_ref(),
-                info.as_ref().map(|i| i.message.as_str()),
-                Some(status_code.as_u16()),
-                info.as_ref().map(|i| i.error_type.as_str()),
+            let mut effective = effective_error_status(
+                status_code.as_u16(),
+                info.as_ref(),
+                opts.map_queue_full_to_429,
             );
+            if opts.replay_enc.is_some()
+                && stream_parser.seen_generation_output
+                && is_pre_execution_upstream_status(effective)
+            {
+                // Generation already produced output and committed the v4
+                // replay nonce. Never surface a retryable 429/503 (or
+                // pre-execution 4xx) that could cause a caller or gateway to
+                // execute the same request on another proxy instance.
+                effective = StatusCode::BAD_GATEWAY;
+            }
+            if !is_pre_execution_upstream_status(effective) {
+                if let Some(ref enc) = opts.replay_enc {
+                    enc.commit_replay();
+                }
+            }
             return Err(AppError::Upstream {
                 // A client media-fetch failure can arrive as an SSE error chunk
                 // with code:500 + `403, message='…', url='…'` — downgrade to 400
                 // here too so it isn't retried/masked as a 502 (cloud-api#606).
-                status: effective_error_status(
-                    status_code.as_u16(),
-                    info.as_ref(),
-                    opts.map_queue_full_to_429,
-                ),
+                status: effective,
                 body: body_bytes,
             });
         }
-        if opts.stream_idle_timeout_secs > 0 && !stream_parser.seen_done {
+        // Any non-error 200 SSE outcome (complete or truncated) permanently
+        // commits the replay nonce before downstream transform / billing / signing.
+        if let Some(ref enc) = opts.replay_enc {
+            enc.commit_replay();
+        }
+        if (opts.stream_idle_timeout_secs > 0 || opts.response_transform.is_some())
+            && !stream_parser.seen_done
+        {
             metrics::counter!(
                 "upstream_stream_incomplete_total",
                 "reason" => "missing_done",
@@ -2108,13 +1771,19 @@ async fn proxy_json_request_inner(
         assembler.into_response(&opts.id_prefix)
     } else {
         // Backend returned plain JSON — process as before.
-        let response_bytes = response
-            .bytes()
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-        let mut data: serde_json::Value =
-            serde_json::from_slice(&response_bytes).map_err(|e| AppError::Internal(e.into()))?;
-        if let Some(error) = data.get("error").filter(|e| e.is_object()) {
+        let response_bytes = response.bytes().await.map_err(|e| {
+            if let Some(ref enc) = opts.replay_enc {
+                enc.commit_replay();
+            }
+            AppError::Internal(e.into())
+        })?;
+        let mut data: serde_json::Value = serde_json::from_slice(&response_bytes).map_err(|e| {
+            if let Some(ref enc) = opts.replay_enc {
+                enc.commit_replay();
+            }
+            AppError::Internal(e.into())
+        })?;
+        if let Some(error) = extract_json_error(&data) {
             // An error body on a 2xx: an engine rejection, not a completion.
             let code = error
                 .get("code")
@@ -2128,23 +1797,27 @@ async fn proxy_json_request_inner(
                 &response_bytes,
                 opts.tracing_ids.as_ref(),
             );
-            note_engine_error(
-                opts.admission.as_ref(),
-                info.as_ref().map(|i| i.message.as_str()),
-                Some(code),
-                info.as_ref().map(|i| i.error_type.as_str()),
-            );
+            let effective = effective_error_status(code, info.as_ref(), opts.map_queue_full_to_429);
+            if !is_pre_execution_upstream_status(effective) {
+                if let Some(ref enc) = opts.replay_enc {
+                    enc.commit_replay();
+                }
+            }
             return Err(AppError::Upstream {
-                status: effective_error_status(code, info.as_ref(), opts.map_queue_full_to_429),
+                status: effective,
                 body: response_bytes,
             });
         }
-        if let Some(permit) = opts.admission.as_ref() {
-            // The whole completion arrived at once: that is its generation start.
-            permit.observe_generation_started();
+        if let Some(ref enc) = opts.replay_enc {
+            enc.commit_replay();
         }
-        // Generate an ID if not present.
-        if data.get("id").and_then(|v| v.as_str()).is_none() {
+        // Generate an ID if not present or blank.
+        if data
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
             let id = format!(
                 "{}-{}",
                 opts.id_prefix,
@@ -2193,14 +1866,13 @@ async fn proxy_json_request_inner(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = provider_tee_signed_text(&opts.model_name, &request_sha256, &response_sha256);
-    let signed = opts.signing.sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, &request_digest, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &chat_id,
@@ -2208,8 +1880,7 @@ async fn proxy_json_request_inner(
         signature_owner(opts.usage_reporter.as_ref()),
     );
 
-    record_completed_request_for(
-        opts.model_label,
+    record_completed_request(
         opts.tracing_ids.as_ref(),
         &opts.model_name,
         &chat_id,
@@ -2271,6 +1942,38 @@ fn inject_streaming(body: &[u8]) -> Result<Vec<u8>, AppError> {
     serde_json::to_vec(&json).map_err(|e| AppError::Internal(e.into()))
 }
 
+fn merge_logprobs(slot: &mut Option<serde_json::Value>, incoming: &serde_json::Value) {
+    let Some(existing) = slot.as_mut().and_then(|v| v.as_object_mut()) else {
+        *slot = Some(incoming.clone());
+        return;
+    };
+    let Some(inc_obj) = incoming.as_object() else {
+        *slot = Some(incoming.clone());
+        return;
+    };
+    for key in ["content", "refusal"] {
+        if let Some(inc_arr) = inc_obj.get(key).and_then(|v| v.as_array()) {
+            match existing.get_mut(key).and_then(|v| v.as_array_mut()) {
+                Some(ex_arr) => ex_arr.extend(inc_arr.iter().cloned()),
+                None => {
+                    existing.insert(key.to_string(), serde_json::Value::Array(inc_arr.clone()));
+                }
+            }
+        }
+    }
+    // Text-completion logprobs (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`).
+    for key in ["tokens", "token_logprobs", "top_logprobs", "text_offset"] {
+        if let Some(inc_arr) = inc_obj.get(key).and_then(|v| v.as_array()) {
+            match existing.get_mut(key).and_then(|v| v.as_array_mut()) {
+                Some(ex_arr) => ex_arr.extend(inc_arr.iter().cloned()),
+                None => {
+                    existing.insert(key.to_string(), serde_json::Value::Array(inc_arr.clone()));
+                }
+            }
+        }
+    }
+}
+
 /// Reassembles streaming SSE chunks into a single non-streaming response.
 ///
 /// Processes `data:` lines from the SSE stream. The capture rules and final
@@ -2281,6 +1984,7 @@ fn inject_streaming(body: &[u8]) -> Result<Vec<u8>, AppError> {
 /// - `TextCompletion`: concatenates `choices[].text` and emits a
 ///   `text_completion` object with `choices[].text`.
 struct StreamingResponseAssembler {
+    stop_at_done: bool,
     line_buffer: String,
     /// Trailing bytes of a character split across chunks.
     utf8_carry: Vec<u8>,
@@ -2373,6 +2077,7 @@ fn merge_extra(target: &mut serde_json::Value, extra: serde_json::Map<String, se
 impl StreamingResponseAssembler {
     fn new(shape: ResponseShape) -> Self {
         Self {
+            stop_at_done: false,
             line_buffer: String::new(),
             utf8_carry: Vec::new(),
             id: None,
@@ -2410,6 +2115,10 @@ impl StreamingResponseAssembler {
                 .unwrap_or("")
                 .trim();
 
+            if self.stop_at_done && data == "[DONE]" {
+                self.line_buffer.clear();
+                break;
+            }
             if !data.is_empty() && data != "[DONE]" {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     self.ingest_event(&parsed);
@@ -2426,14 +2135,18 @@ impl StreamingResponseAssembler {
         // `data: {"error": {"object":"error","message":"...","type":"...","code":<http_status>}}`
         // mid-stream while keeping the SSE response otherwise well-formed.
         if self.error.is_none() {
-            if let Some(err) = event.get("error").filter(|v| v.is_object()) {
-                self.error = Some(err.clone());
+            if let Some(err) = extract_json_error(event) {
+                self.error = Some(err);
             }
         }
 
         // Capture top-level fields from the first event.
         if self.id.is_none() {
-            self.id = event.get("id").and_then(|v| v.as_str()).map(String::from);
+            self.id = event
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.trim().is_empty())
+                .map(String::from);
         }
         if self.model.is_none() {
             self.model = event
@@ -2566,7 +2279,7 @@ impl StreamingResponseAssembler {
                     ca.finish_reason = Some(fr.to_string());
                 }
                 if let Some(lp) = choice.get("logprobs").filter(|v| !v.is_null()) {
-                    ca.logprobs = Some(lp.clone());
+                    merge_logprobs(&mut ca.logprobs, lp);
                 }
 
                 // Preserve unknown choice-level fields (e.g. `matched_stop`, or
@@ -2744,39 +2457,24 @@ impl ChoiceAssembler {
     }
 }
 
-/// How long to wait for the upstream's first SSE event before handing the
-/// stream over, when to wait at all.
-enum FirstEvent {
-    /// The bounded error peek (`VLLM_PROXY_STREAM_ERROR_PEEK_MS`). A first
-    /// token slower than this just times out and the stream goes on.
-    Peek(std::time::Duration),
-    /// Until it arrives: the request carries a first-token deadline, and this
-    /// event is what that deadline is about. The response headers are not
-    /// enough — an engine can send its 200 before it has generated anything
-    /// (vLLM does), which would satisfy a deadline with silence. Unbounded on
-    /// purpose: the handler ends this wait by dropping the future when the
-    /// deadline passes.
-    Deadline,
-}
+/// How long an E2EE v4 stream waits for the upstream's first SSE event
+/// (`peek_first_sse_stream`). An engine that rejects a request at admission
+/// (queue full, priority abort) still answers HTTP 200 and puts
+/// `data: {"error": …}` first: within this bound that becomes an HTTP error and
+/// the replay nonce is released, so the same encrypted request can be retried.
+/// A slower first token times the wait out and the stream goes on, so a long
+/// prefill is not held back.
+const E2EE_V4_FIRST_EVENT_PEEK: std::time::Duration = std::time::Duration::from_millis(500);
 
-impl FirstEvent {
-    fn wait_for(opts: &ProxyOpts) -> Option<Self> {
-        if opts.first_token_deadline.is_some() {
-            return Some(Self::Deadline);
-        }
-        (opts.stream_error_peek_ms > 0)
-            .then(|| Self::Peek(std::time::Duration::from_millis(opts.stream_error_peek_ms)))
-    }
+/// The first-event wait of a stream: only E2EE v4 streams have one.
+pub(crate) fn first_event_peek(is_v4: bool) -> Option<std::time::Duration> {
+    is_v4.then_some(E2EE_V4_FIRST_EVENT_PEEK)
 }
 
 /// Open the upstream stream, or produce the error that must decide the
-/// response. The wait for the first event lives here (see `FirstEvent`): an
-/// engine that rejects at admission (queue full, priority abort) still answers
-/// HTTP 200 and puts `data: {"error": …}` first; surfacing that as a real error
-/// status lets clients retry elsewhere instead of consuming a 200 that fails
-/// mid-stream. A slow first token simply times the peek out and the stream
-/// proceeds unchanged. Dropping this future drops the upstream connection with
-/// it.
+/// response. An E2EE v4 stream first waits briefly for its first event
+/// (`first_event_peek`), so an immediate engine rejection still becomes a
+/// status. Dropping this future drops the upstream connection with it.
 async fn open_upstream_stream(
     client: &reqwest::Client,
     url: &mut String,
@@ -2789,143 +2487,185 @@ async fn open_upstream_stream(
     if !status.is_success() {
         let body = response.bytes().await.unwrap_or_else(|_| Bytes::from("{}"));
         let info = log_upstream_error(status, url, &body, opts.tracing_ids.as_ref());
-        note_engine_error(
-            opts.admission.as_ref(),
-            info.as_ref().map(|i| i.message.as_str()),
-            Some(status.as_u16()),
-            info.as_ref().map(|i| i.error_type.as_str()),
-        );
+        let effective =
+            effective_error_status(status.as_u16(), info.as_ref(), opts.map_queue_full_to_429);
+        if !is_pre_execution_upstream_status(effective) {
+            if let Some(ref enc) = opts.replay_enc {
+                enc.commit_replay();
+            }
+        }
         return Err(AppError::Upstream {
-            status: effective_error_status(
-                status.as_u16(),
-                info.as_ref(),
-                opts.map_queue_full_to_429,
-            ),
+            status: effective,
             body,
         });
     }
 
-    let mut byte_stream = response.bytes_stream();
-    let mut first_chunk: Option<Bytes> = None;
-    if let Some(wait) = FirstEvent::wait_for(opts) {
-        use futures_util::StreamExt;
-        let first_event = match wait {
-            FirstEvent::Peek(bound) => tokio::time::timeout(bound, byte_stream.next()).await,
-            FirstEvent::Deadline => Ok(byte_stream.next().await),
+    if opts.chunk_transform.is_some() {
+        let reject = if opts.stream_end_transform.is_some() {
+            // E2EE v4 strictly requires `text/event-stream` media-type essence.
+            !content_type_is_event_stream(response.headers())
+        } else {
+            // Legacy v1-v3 streams must never pass through JSON bodies verbatim.
+            let ct = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            ct.contains("json")
         };
-        match first_event {
-            Ok(Some(Ok(chunk))) => {
-                if let Some(err) = first_sse_error_event(&chunk) {
-                    let code = err
-                        .get("code")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|c| u16::try_from(c).ok())
-                        .filter(|c| (400..600).contains(c))
-                        .unwrap_or(502);
-                    let body = Bytes::from(
-                        serde_json::to_vec(&serde_json::json!({ "error": err }))
-                            .map_err(|e| AppError::Internal(e.into()))?,
-                    );
-                    let info = log_upstream_error(
-                        reqwest::StatusCode::from_u16(code)
-                            .unwrap_or(reqwest::StatusCode::BAD_GATEWAY),
-                        url,
-                        &body,
-                        opts.tracing_ids.as_ref(),
-                    );
-                    note_engine_error(
-                        opts.admission.as_ref(),
-                        info.as_ref().map(|i| i.message.as_str()),
-                        Some(code),
-                        info.as_ref().map(|i| i.error_type.as_str()),
-                    );
-                    metrics::counter!("upstream_stream_first_event_errors_total").increment(1);
-                    return Err(AppError::Upstream {
-                        status: effective_error_status(
-                            code,
-                            info.as_ref(),
-                            opts.map_queue_full_to_429,
-                        ),
-                        body,
-                    });
-                }
-                first_chunk = Some(chunk);
+        if reject {
+            if let Some(ref enc) = opts.replay_enc {
+                enc.commit_replay();
             }
-            Ok(Some(Err(_))) => {
-                warn!(
-                    error_kind = "upstream_read",
-                    "Upstream stream failed before its first event"
-                );
-                return Err(AppError::UpstreamParsed {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "Upstream response stream failed before completion".to_string(),
-                    error_type: "upstream_stream_incomplete".to_string(),
-                });
-            }
-            Ok(None) => {
-                return Err(AppError::UpstreamParsed {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "Upstream response stream ended before completion".to_string(),
-                    error_type: "upstream_stream_incomplete".to_string(),
-                });
-            }
-            Err(_elapsed) => {}
+            return Err(AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Upstream did not return text/event-stream for encrypted stream"
+                    .to_string(),
+                error_type: "upstream_error".to_string(),
+            });
         }
     }
 
-    // Re-attach the peeked chunk so the pump sees the complete stream.
+    peek_first_sse_stream(
+        response,
+        url,
+        first_event_peek(opts.stream_end_transform.is_some()),
+        opts.map_queue_full_to_429,
+        opts.tracing_ids.as_ref(),
+        opts.replay_enc.as_ref(),
+    )
+    .await
+}
+
+/// Peek the first SSE event of an HTTP 200 upstream stream, for at most
+/// `wait`, before committing the v4 replay nonce or returning HTTP 200 to the
+/// caller. Converts immediate pre-execution SSE rejections (e.g. queue-full
+/// 503/429) into `Err(AppError::Upstream)` without committing the nonce, and
+/// chains any peeked chunks back onto the returned byte stream. `None` hands
+/// the stream over at once.
+pub(crate) async fn peek_first_sse_stream(
+    response: reqwest::Response,
+    url: &str,
+    wait: Option<std::time::Duration>,
+    map_queue_full_to_429: bool,
+    tracing_ids: Option<&TracingIds>,
+    replay_enc: Option<&crate::encryption::ActiveEncryption>,
+) -> Result<UpstreamByteStream, AppError> {
+    let mut byte_stream = response.bytes_stream();
+    let mut peeked_chunks: Vec<Bytes> = Vec::new();
+    if let Some(wait) = wait {
+        use futures_util::StreamExt;
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut peek_buf: Vec<u8> = Vec::new();
+        let mut saw_stream_error = false;
+        let mut saw_empty_eof = false;
+
+        loop {
+            match tokio::time::timeout_at(deadline, byte_stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    peeked_chunks.push(chunk.clone());
+                    peek_buf.extend_from_slice(&chunk);
+                    if first_sse_event_peek_status(&peek_buf) != FirstEventPeekStatus::NeedMore {
+                        break;
+                    }
+                }
+                Ok(Some(Err(_))) => {
+                    saw_stream_error = true;
+                    break;
+                }
+                Ok(None) => {
+                    saw_empty_eof = peeked_chunks.is_empty();
+                    break;
+                }
+                Err(_elapsed) => break,
+            }
+        }
+
+        if let Some(err) = first_sse_error_event(&peek_buf) {
+            let code = err
+                .get("code")
+                .and_then(|v| v.as_u64())
+                .and_then(|c| u16::try_from(c).ok())
+                .filter(|c| (400..600).contains(c))
+                .unwrap_or(502);
+            let body = Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "error": err }))
+                    .map_err(|e| AppError::Internal(e.into()))?,
+            );
+            let info = log_upstream_error(
+                reqwest::StatusCode::from_u16(code).unwrap_or(reqwest::StatusCode::BAD_GATEWAY),
+                url,
+                &body,
+                tracing_ids,
+            );
+            metrics::counter!("upstream_stream_first_event_errors_total").increment(1);
+            let effective = effective_error_status(code, info.as_ref(), map_queue_full_to_429);
+            if !is_pre_execution_upstream_status(effective) {
+                if let Some(enc) = replay_enc {
+                    enc.commit_replay();
+                }
+            }
+            return Err(AppError::Upstream {
+                status: effective,
+                body,
+            });
+        }
+
+        if saw_stream_error {
+            if let Some(enc) = replay_enc {
+                enc.commit_replay();
+            }
+            warn!(
+                error_kind = "upstream_read",
+                "Upstream stream failed before its first event"
+            );
+            return Err(AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Upstream response stream failed before completion".to_string(),
+                error_type: "upstream_stream_incomplete".to_string(),
+            });
+        }
+
+        if saw_empty_eof {
+            if let Some(enc) = replay_enc {
+                enc.commit_replay();
+            }
+            return Err(AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Upstream response stream ended before completion".to_string(),
+                error_type: "upstream_stream_incomplete".to_string(),
+            });
+        }
+    }
+
+    // Stream accepted on HTTP 200 without a first-event rejection: commit the
+    // replay nonce permanently before streaming any chunks to the caller.
+    if let Some(enc) = replay_enc {
+        enc.commit_replay();
+    }
+
+    // Re-attach peeked chunks so the pump sees the complete stream.
     Ok(Box::pin(futures_util::stream::StreamExt::chain(
-        futures_util::stream::iter(first_chunk.map(Ok)),
+        futures_util::stream::iter(peeked_chunks.into_iter().map(Ok)),
         byte_stream,
     )))
 }
 
 /// The upstream body, boxed so the peeked first chunk can be re-attached
 /// without naming the combinator's type.
-type UpstreamByteStream =
+pub(crate) type UpstreamByteStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>;
-
-/// Body of a failure the client can no longer be told about with a status code.
-const LATE_STREAM_ERROR: &[u8] = br#"{"error":{"message":"Upstream request failed","type":"upstream_error","param":null,"code":null}}"#;
-
-/// Render a late upstream failure as the terminal SSE event pair an engine
-/// would have sent on an already-committed 200: the same sanitized body
-/// `AppError` produces for a status response, then `[DONE]`.
-async fn late_error_event(err: AppError) -> Bytes {
-    use http_body_util::BodyExt;
-    let body = axum::response::IntoResponse::into_response(err)
-        .into_body()
-        .collect()
-        .await
-        .map(|collected| collected.to_bytes())
-        .unwrap_or_else(|_| Bytes::from_static(LATE_STREAM_ERROR));
-    let mut frame = Vec::with_capacity(body.len() + 24);
-    frame.extend_from_slice(b"data: ");
-    frame.extend_from_slice(&body);
-    frame.extend_from_slice(b"\n\ndata: [DONE]\n\n");
-    Bytes::from(frame)
-}
 
 /// Proxy a streaming SSE request. Hashes all chunks, signs at end, caches signature.
 ///
-/// The upstream decides the HTTP status, as long as it answers within
-/// `stream_commit_ms`. That window exists because an engine sends its SSE
-/// response headers only together with its first event (SGLang kick-starts the
-/// generator before returning the stream), so a long prefill is complete
-/// silence on the wire — a 192k-token prompt measured 23.6 s of it — and an
-/// aggregator that cancels a silent provider fails the request over to someone
-/// else. Once the window expires this commits `200 text/event-stream` itself
-/// and the keep-alive comments start, which is what tells the aggregator the
-/// request is still being worked on.
-///
-/// The trade is deliberate: an upstream failure arriving after the commit can
-/// no longer be a status code and is delivered as a terminal SSE `error` event
-/// instead. Engine rejections arrive in milliseconds, well inside any sane
-/// window, but a genuine validation error can be slow when it follows the
-/// tokenization of a very large prompt (a context-length 400 measured 13.9 s on
-/// a 1.2M-token body), so size the window above the errors a deployment
-/// actually produces. Zero — the default, and every in-CVM deployment — keeps
-/// the old behavior: nothing reaches the client until the upstream has answered.
+/// The upstream decides the HTTP status: nothing reaches the client until the
+/// upstream has answered. An engine sends its SSE response headers only
+/// together with its first event (SGLang kick-starts the generator before
+/// returning the stream), so a long prefill is complete silence on the wire.
 pub async fn proxy_streaming_request(
     client: &reqwest::Client,
     url: &str,
@@ -2944,23 +2684,7 @@ async fn proxy_streaming_request_inner(
     request_body: Vec<u8>,
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
-    // A request under a first-token deadline is never committed early: it is
-    // either answered by the upstream within the deadline or refused, and the
-    // caller's own deadline is not extended by keep-alives anyway.
-    let deadline = opts.first_token_deadline;
-    if let Some(deadline) = deadline {
-        if deadline.expired() {
-            // Authentication and pre-dispatch validation already spent the
-            // budget: refuse without touching an engine. Dropping `opts` here
-            // releases the backend guard and the (undispatched) permit.
-            return Err(deadline.refusal());
-        }
-    }
-
-    let request_sha256 = opts
-        .request_hash
-        .take()
-        .unwrap_or_else(|| hex::encode(Sha256::digest(&request_body)));
+    let request_digest = opts.take_request_digest(&request_body);
 
     // The response header must be known before the provider's SSE ID arrives.
     // Billing uses this request-scoped ID; signature caching still uses the
@@ -2970,152 +2694,71 @@ async fn proxy_streaming_request_inner(
         None => (None, None),
     };
 
-    let commit_after = if deadline.is_some() {
-        0
-    } else {
-        opts.stream_commit_ms
-    };
-    let keepalive_secs = opts.sse_keepalive_secs;
     let client = client.clone();
     let mut url = url.to_string();
+    let default_stream_object = match opts.response_shape {
+        ResponseShape::TextCompletion => "text_completion",
+        ResponseShape::ChatCompletion => "chat.completion.chunk",
+    };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
-    // Carries the upstream's verdict back while it can still become a status
-    // code. Dropping the receiver is the "already committed" signal the task
-    // below watches for.
-    let (start_tx, mut start_rx) = tokio::sync::oneshot::channel::<Result<(), AppError>>();
-    // Set by the handler when it gives up on the first-token deadline, always
-    // before `start_rx` is dropped: the task must then drop the upstream
-    // attempt instead of reading that drop as "the response was committed"
-    // (and the dropped body channel as a client disconnect).
-    let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let task_refused = refused.clone();
+    // Carries the upstream's verdict back, which decides the status. The
+    // receiver is dropped early only with the handler itself, when the client
+    // leaves before a response exists: the task below watches for that.
+    let (mut start_tx, start_rx) = tokio::sync::oneshot::channel::<Result<(), AppError>>();
 
     // Consume upstream and forward chunks. Uses select! on tx.closed() to
     // detect client disconnect while waiting for upstream data, preventing
     // resource leaks from abandoned connections. Instrumented with the request
     // span: a spawned task does not inherit it, and opening the upstream (the
     // connect failures and fail-overs, and every failure before the first
-    // event) happens in here now, where those lines are only useful with the
+    // event) happens in here, where those lines are only useful with the
     // request_id on them.
     let task = async move {
         let upstream_start = std::time::Instant::now();
-        let mut start_tx = Some(start_tx);
-        let mut committed = false;
 
-        // Opening the upstream stream is itself a wait — the engine answers
-        // only when it has something to say. Keep-alives run here too, from
-        // the moment the response is committed, so the client is not left
-        // staring at a silent socket for the whole prefill.
-        let encrypted = opts.chunk_transform.is_some();
+        // Opening the upstream stream is itself a wait: the engine answers
+        // only when it has something to say.
         let opened = {
             let open = open_upstream_stream(&client, &mut url, request_body, &mut opts);
             tokio::pin!(open);
-            let mut keepalive =
-                tokio::time::interval(std::time::Duration::from_secs(keepalive_secs.max(1)));
-            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            keepalive.tick().await;
+            let mut handler_gone = false;
             loop {
                 tokio::select! {
-                    // Biased so that a handler that is already gone is seen
-                    // before `open` is polled: a request refused on its
-                    // deadline before this task's first poll never reaches an
-                    // engine at all. The arm disables itself once committed,
-                    // so it cannot starve the others. The order settles every
-                    // tie deterministically, feature on or off: handler gone,
-                    // upstream verdict, client disconnect, keep-alive — a tick
-                    // that is ready at the same instant as a disconnect can no
-                    // longer swallow its log line and counter.
+                    // Biased so that the order settles every tie
+                    // deterministically: handler gone, upstream verdict,
+                    // client disconnect. A verdict that is ready when the
+                    // client leaves is therefore still taken. The first arm
+                    // disables itself, so it cannot starve the others.
                     biased;
-                    _ = async {
-                        start_tx
-                            .as_mut()
-                            .expect("kept until the verdict is sent")
-                            .closed()
-                            .await
-                    }, if !committed => {
-                        if deadline_refused(&task_refused) {
-                            // The handler answered 429 on the first-token
-                            // deadline. Dropping `open` here aborts the
-                            // upstream request so the engine stops working on
-                            // it, and returning releases the backend guard
-                            // and the admission permit with `opts`. Not a
-                            // client disconnect: nothing is logged or counted.
-                            return;
-                        }
-                        committed = true;
-                        keepalive.reset();
-                    }
+                    _ = start_tx.closed(), if !handler_gone => handler_gone = true,
                     opened = &mut open => break opened,
-                    _ = tx.closed(), if committed => {
+                    _ = tx.closed(), if handler_gone => {
+                        // Dropping `open` here aborts the upstream request so
+                        // the engine stops working on it, and returning
+                        // releases the backend guard with `opts`.
                         info!("Client disconnected before the upstream answered");
                         metrics::counter!("stream_client_disconnects_total").increment(1);
                         return;
-                    }
-                    _ = keepalive.tick(), if committed && keepalive_secs > 0 => {
-                        if tx
-                            .send(Ok(Bytes::from_static(SSE_KEEPALIVE_COMMENT)))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        metrics::counter!("sse_keepalive_comments_total").increment(1);
                     }
                 }
             }
         };
 
-        // The deadline can pass while the upstream is being opened, and the
-        // hand-off below is the election (see `elect_over_deadline`): a send
-        // that fails can only have failed on the channel the handler closed
-        // after setting the flag, so the load then sees it and this request is
-        // refused; a send that succeeds is picked up by the handler's own
-        // `try_recv` and the stream is served. Nothing is reported for a
-        // refused request — no usage, no late error, no disconnect. This first
-        // check is only an early exit; a return here leaves nothing sent, so
-        // the handler refuses.
-        if deadline_refused(&task_refused) {
-            return;
-        }
-
-        // List mode: what a failure of this stream is counted under
-        // (`model_metrics::count_stream_error`), decided once, as the
-        // upstream answers. Nothing when the client is already gone by then:
-        // it left on its 200 or before any status was sent, and that is a
-        // disconnect, not a failed stream.
-        let stream_errors = opts.model_request.filter(|_| !tx.is_closed());
-
         let byte_stream = match opened {
             Ok(stream) => {
-                let delivered = start_tx
-                    .take()
-                    .is_some_and(|sender| sender.send(Ok(())).is_ok());
-                if !delivered && deadline_refused(&task_refused) {
-                    return;
-                }
+                // Undelivered when the client just left: the loop below sees
+                // that and ends as it does for any client that leaves.
+                let _ = start_tx.send(Ok(()));
                 stream
             }
             Err(err) => {
-                let undelivered = match start_tx.take() {
-                    Some(sender) => sender
-                        .send(Err(err))
-                        .err()
-                        .and_then(|verdict| verdict.err()),
-                    None => Some(err),
-                };
-                if let Some(err) = undelivered {
-                    if deadline_refused(&task_refused) {
-                        return;
-                    }
-                    // Too late for a status line: the client already has a 200.
+                if let Err(Err(err)) = start_tx.send(Err(err)) {
+                    // The client left just as the upstream failed: nobody is
+                    // told. Rendering the error still counts it (and logs it,
+                    // when it is an internal one).
                     metrics::counter!("stream_late_upstream_errors_total").increment(1);
-                    crate::model_metrics::count_stream_error(stream_errors);
-                    let _ = tx
-                        .send(Ok(
-                            late_error_event(err.for_encrypted_request(encrypted)).await
-                        ))
-                        .await;
+                    let _ = err.into_response();
                 }
                 return;
             }
@@ -3125,16 +2768,14 @@ async fn proxy_streaming_request_inner(
         let (log_request_id, log_org_id, log_workspace_id) = log_ids_or_empty(&opts.tracing_ids);
         let completion_tracing_ids = opts.tracing_ids.clone();
 
-        let signing = opts.signing;
+        let signing = opts.receipt_signer();
         let cache = opts.cache;
         let usage_reporter = opts.usage_reporter;
         let model_name = opts.model_name;
-        let model_label = opts.model_label;
         let chunk_transform = opts.chunk_transform;
+        let stream_end_transform = opts.stream_end_transform;
         let backend_guard = opts.backend_guard;
-        let admission = opts.admission;
         let stream_idle_timeout_secs = opts.stream_idle_timeout_secs;
-        let sse_keepalive_secs = keepalive_secs;
 
         use futures_util::StreamExt;
 
@@ -3142,32 +2783,22 @@ async fn proxy_streaming_request_inner(
         // Keep backend_guard alive for the full duration of the stream
         // so active_conns tracking is accurate for least-connections selection.
         let _backend_guard = backend_guard;
-        // Same for the admission permit: the budget slot is held until the
-        // stream ends, and the first chunk is its TTFT sample.
-        let admission = admission;
 
         let mut byte_stream = std::pin::pin!(byte_stream);
-        let mut hasher = Sha256::new();
+        let mut hasher = signing.body_hasher();
         let mut parser = SseParser::new();
+        parser.stop_at_done = stream_end_transform.is_some();
         let mut upstream_error = false;
         let mut error_event_seen = false;
         let mut downstream_closed = false;
         let mut incomplete_reason = None;
         let mut received_upstream_progress = false;
         let mut transformer = SseTransformer::new(chunk_transform)
-            .with_served_model(usage_reporter.as_ref().map(|_| model_name.clone()));
+            .with_stream_end_transform(stream_end_transform)
+            .with_served_model(usage_reporter.as_ref().map(|_| model_name.clone()))
+            .with_default_object(default_stream_object);
 
-        // Keep-alive comments while the upstream is silent (queueing, long
-        // prefill, grammar compilation): SSE consumers ignore comment lines,
-        // but intermediaries with a read timeout would otherwise cancel the
-        // request. Reset on every upstream chunk; the first tick is immediate
-        // and consumed here so the first comment waits a full period.
-        let mut keepalive =
-            tokio::time::interval(std::time::Duration::from_secs(sse_keepalive_secs.max(1)));
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
-        // Idle watchdog deadline, measured from the last upstream chunk so the
-        // keep-alive ticks (which also wake this loop) cannot push it back.
+        // Idle watchdog deadline, measured from the last upstream chunk.
         let idle_timeout = std::time::Duration::from_secs(stream_idle_timeout_secs);
         let mut last_upstream_chunk = tokio::time::Instant::now();
 
@@ -3176,51 +2807,76 @@ async fn proxy_streaming_request_inner(
                 chunk = byte_stream.next() => {
                     match chunk {
                         Some(Ok(chunk)) => {
-                            keepalive.reset();
                             last_upstream_chunk = tokio::time::Instant::now();
                             received_upstream_progress |= parser.process_chunk(&chunk);
-                            // An engine rejection that arrived after the peek
-                            // window (or split across chunks) is already on a
-                            // committed 200; admission still learns about it,
-                            // and it is not a generation event.
-                            if let Some(error) = parser.take_error_event() {
+                            // An engine rejection that arrives as an event is
+                            // already on a 200.
+                            if parser.take_error_event().is_some() {
                                 metrics::counter!(
                                     "upstream_stream_error_events_total",
                                     "phase" => "after_headers"
                                 )
                                 .increment(1);
                                 error_event_seen = true;
-                                note_engine_error(
-                                    admission.as_ref(),
-                                    error.get("message").and_then(|m| m.as_str()),
-                                    None,
-                                    None,
-                                );
-                            }
-                            if parser.seen_generation_output {
-                                if let Some(permit) = admission.as_ref() {
-                                    permit.observe_generation_started();
-                                }
                             }
 
                             // Normalize (and encrypt, if active) the chunk, then hash
                             // what the client actually receives for signatures.
                             let to_send = match transformer.process_chunk(&chunk) {
                                 Ok(transformed) => transformed,
-                                Err(_) => {
+                                Err(err) => {
                                     error!(error_kind = "transform", "Stream transform failed");
-                                    let _ = tx.send(Err(std::io::Error::other(
-                                        "Stream transform failed",
-                                    ))).await;
                                     upstream_error = true;
                                     incomplete_reason = Some("transform_error");
+                                    if transformer.is_v4() {
+                                        if !err.emitted.is_empty() {
+                                            let mut prefix = err.emitted.to_vec();
+                                            if !prefix.ends_with(b"\n\n")
+                                                && !prefix.ends_with(b"\r\n\r\n")
+                                            {
+                                                if prefix.ends_with(b"\r\n") {
+                                                    prefix.extend_from_slice(b"\r\n");
+                                                } else if prefix.ends_with(b"\n") {
+                                                    prefix.push(b'\n');
+                                                } else {
+                                                    prefix.extend_from_slice(b"\n\n");
+                                                }
+                                            }
+                                            let prefix = Bytes::from(prefix);
+                                            hasher.update(&prefix);
+                                            if tx.send(Ok(prefix)).await.is_err() {
+                                                downstream_closed = true;
+                                                break;
+                                            }
+                                        }
+                                        if let Some(abort_bytes) =
+                                            transformer.emit_abort_bytes(Some(502), "upstream_error")
+                                        {
+                                            hasher.update(&abort_bytes);
+                                            let _ = tx.send(Ok(abort_bytes)).await;
+                                        }
+                                    } else {
+                                        let _ = tx
+                                            .send(Err(std::io::Error::other(
+                                                "Stream transform failed",
+                                            )))
+                                            .await;
+                                    }
                                     break;
                                 }
                             };
-                            hasher.update(&to_send);
-
-                            if tx.send(Ok(to_send)).await.is_err() {
-                                downstream_closed = true;
+                            if !to_send.is_empty() {
+                                hasher.update(&to_send);
+                                if tx.send(Ok(to_send)).await.is_err() {
+                                    downstream_closed = true;
+                                    break;
+                                }
+                            }
+                            if transformer.aborted {
+                                error_event_seen = true;
+                                break;
+                            }
+                            if transformer.is_v4() && transformer.terminal_emitted {
                                 break;
                             }
                         }
@@ -3228,7 +2884,14 @@ async fn proxy_streaming_request_inner(
                             error!(error_kind = "upstream_read", "Error reading upstream stream");
                             upstream_error = true;
                             incomplete_reason = Some("upstream_read_error");
-                            let _ = tx.send(Err(std::io::Error::other("Upstream stream failed"))).await;
+                            if let Some(abort_bytes) =
+                                transformer.emit_abort_bytes(Some(502), "upstream_stream_error")
+                            {
+                                hasher.update(&abort_bytes);
+                                let _ = tx.send(Ok(abort_bytes)).await;
+                            } else {
+                                let _ = tx.send(Err(std::io::Error::other("Upstream stream failed"))).await;
+                            }
                             break;
                         }
                         None => break, // stream ended
@@ -3239,14 +2902,6 @@ async fn proxy_streaming_request_inner(
                     metrics::counter!("stream_client_disconnects_total").increment(1);
                     downstream_closed = true;
                     break;
-                }
-                _ = keepalive.tick(), if sse_keepalive_secs > 0 => {
-                    // Not hashed: comments are transport padding, not response content.
-                    if tx.send(Ok(Bytes::from_static(SSE_KEEPALIVE_COMMENT))).await.is_err() {
-                        downstream_closed = true;
-                        break;
-                    }
-                    metrics::counter!("sse_keepalive_comments_total").increment(1);
                 }
                 _ = tokio::time::sleep_until(last_upstream_chunk + idle_timeout),
                     if stream_idle_timeout_secs > 0 && received_upstream_progress => {
@@ -3260,10 +2915,17 @@ async fn proxy_streaming_request_inner(
                     );
                     upstream_error = true;
                     incomplete_reason = Some("idle_timeout");
-                    let _ = tx.send(Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Upstream response stream timed out",
-                    ))).await;
+                    if let Some(abort_bytes) =
+                        transformer.emit_abort_bytes(Some(504), "upstream_stream_idle_timeout")
+                    {
+                        hasher.update(&abort_bytes);
+                        let _ = tx.send(Ok(abort_bytes)).await;
+                    } else {
+                        let _ = tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Upstream response stream timed out",
+                        ))).await;
+                    }
                     break;
                 }
             }
@@ -3272,7 +2934,7 @@ async fn proxy_streaming_request_inner(
         parser.finish();
 
         // Flush any remaining buffered content in the transformer
-        if !upstream_error && !downstream_closed {
+        if !upstream_error && !downstream_closed && !transformer.aborted {
             match transformer.flush() {
                 Ok(flushed) if !flushed.is_empty() => {
                     hasher.update(&flushed);
@@ -3282,40 +2944,57 @@ async fn proxy_streaming_request_inner(
                 }
                 Err(_) => {
                     error!(error_kind = "transform", "Stream transform flush failed");
-                    let _ = tx
-                        .send(Err(std::io::Error::other("Stream transform failed")))
-                        .await;
                     upstream_error = true;
                     incomplete_reason = Some("transform_error");
+                    if let Some(abort_bytes) =
+                        transformer.emit_abort_bytes(Some(502), "upstream_error")
+                    {
+                        hasher.update(&abort_bytes);
+                        let _ = tx.send(Ok(abort_bytes)).await;
+                    } else {
+                        let _ = tx
+                            .send(Err(std::io::Error::other("Stream transform failed")))
+                            .await;
+                    }
                 }
                 _ => {}
             }
+            if transformer.aborted {
+                error_event_seen = true;
+            }
         }
 
-        // Once the watchdog is enabled, an upstream EOF without the protocol
-        // terminator is an explicit downstream body error rather than a
-        // successful-looking truncated HTTP 200.
-        if stream_idle_timeout_secs > 0
-            && !upstream_error
+        // Under E2EE v4, an upstream EOF without `[DONE]` always emits an
+        // authenticated `encrypted_abort` frame (regardless of idle watchdog
+        // configuration) so clients distinguish upstream truncation from
+        // tampering. On non-v4 streams with the watchdog enabled, preserve
+        // the explicit downstream body error.
+        if !upstream_error && !downstream_closed && !parser.seen_done && !transformer.aborted {
+            if transformer.is_v4() {
+                incomplete_reason = Some("missing_done");
+                if let Some(abort_bytes) =
+                    transformer.emit_abort_bytes(Some(502), "upstream_stream_incomplete")
+                {
+                    hasher.update(&abort_bytes);
+                    let _ = tx.send(Ok(abort_bytes)).await;
+                }
+            } else if stream_idle_timeout_secs > 0 {
+                incomplete_reason = Some("missing_done");
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Upstream response stream ended before [DONE]",
+                    )))
+                    .await;
+            }
+        }
+
+        let completed_cleanly = !upstream_error
             && !downstream_closed
-            && !parser.seen_done
-        {
-            incomplete_reason = Some("missing_done");
-            let _ = tx
-                .send(Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "Upstream response stream ended before [DONE]",
-                )))
-                .await;
-        }
-
-        let completed_cleanly = !upstream_error && !downstream_closed && parser.seen_done;
-        // Once per stream: its 200 is out and it then failed, on an engine
-        // error event or by not completing. A client that left in the middle
-        // is not a failure of the stream.
-        if error_event_seen || (!completed_cleanly && !downstream_closed) {
-            crate::model_metrics::count_stream_error(stream_errors);
-        }
+            && parser.seen_done
+            && !error_event_seen
+            && !transformer.aborted
+            && (!transformer.is_v4() || transformer.clean_end_emitted);
         if !completed_cleanly && !downstream_closed {
             let reason = incomplete_reason.unwrap_or("missing_done");
             metrics::counter!(
@@ -3368,40 +3047,39 @@ async fn proxy_streaming_request_inner(
 
         // Only sign and cache for a fully completed stream
         if completed_cleanly {
-            let response_sha256 = hex::encode(hasher.finalize());
+            let response_digest = hasher.finish();
             if let Some(ref id) = parser.chat_id {
-                let text = provider_tee_signed_text(&model_name, &request_sha256, &response_sha256);
-                let signature_cached = match signing.sign_chat(&text) {
-                    Ok(signed) => match serde_json::to_string(&signed) {
-                        Ok(signed_json) => {
-                            cache.set_chat(
-                                id,
-                                &signed_json,
-                                signature_owner(usage_reporter.as_ref()),
-                            );
-                            true
-                        }
+                let signature_cached =
+                    match signing.sign_digests(&model_name, &request_digest, &response_digest) {
+                        Ok(signed) => match serde_json::to_string(&signed) {
+                            Ok(signed_json) => {
+                                cache.set_chat(
+                                    id,
+                                    &signed_json,
+                                    signature_owner(usage_reporter.as_ref()),
+                                );
+                                true
+                            }
+                            Err(_) => {
+                                error!(
+                                    error_kind = "serialization",
+                                    "Failed to serialize streaming signature"
+                                );
+                                false
+                            }
+                        },
                         Err(_) => {
                             error!(
-                                error_kind = "serialization",
-                                "Failed to serialize streaming signature"
+                                error_kind = "signing",
+                                "Signing failed for streaming response"
                             );
                             false
                         }
-                    },
-                    Err(_) => {
-                        error!(
-                            error_kind = "signing",
-                            "Signing failed for streaming response"
-                        );
-                        false
-                    }
-                };
+                    };
 
                 if signature_cached {
                     let (input_tokens, output_tokens) = parser.usage.unwrap_or((0, 0));
-                    record_completed_request_for(
-                        model_label,
+                    record_completed_request(
                         completion_tracing_ids.as_ref(),
                         &model_name,
                         id,
@@ -3428,43 +3106,14 @@ async fn proxy_streaming_request_inner(
         tracing::Span::current(),
     ));
 
-    // The upstream gets `commit_after` to prove itself; past that the response
-    // is committed and any failure becomes a stream event instead of a status.
-    // Under a first-token deadline the wait is bounded by the deadline
-    // instead: the caller's own timer is already running, and a 200 it cancels
-    // is booked against us as a timeout while a 429 is not.
-    let verdict = if let Some(deadline) = deadline {
-        match tokio::time::timeout(deadline.remaining().unwrap_or_default(), &mut start_rx).await {
-            Ok(received) => Some(received),
-            Err(_elapsed) => match elect_over_deadline(&mut start_rx, &refused) {
-                Some(verdict) => Some(Ok(verdict)),
-                None => return Err(deadline.refusal()),
-            },
-        }
-    } else if commit_after > 0 {
-        match tokio::time::timeout(std::time::Duration::from_millis(commit_after), start_rx).await {
-            Ok(received) => Some(received),
-            Err(_elapsed) => {
-                metrics::counter!("stream_committed_before_upstream_total").increment(1);
-                debug!(
-                    commit_after_ms = commit_after,
-                    "Committing the SSE response before the upstream answered"
-                );
-                None
-            }
-        }
-    } else {
-        Some(start_rx.await)
-    };
-    match verdict {
-        Some(Ok(Ok(()))) => {}
-        Some(Ok(Err(err))) => return Err(err),
-        Some(Err(_recv)) => {
+    match start_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err),
+        Err(_recv) => {
             return Err(AppError::Internal(anyhow::anyhow!(
                 "streaming task ended before the upstream answered"
             )))
         }
-        None => {}
     }
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -3515,6 +3164,34 @@ pub(crate) fn mirror_reasoning_usage(usage: &mut serde_json::Value) {
     }
 }
 
+/// Keep the first usable ID. A v4 stream binds all frames to that one ID.
+pub(crate) fn observe_stream_id(
+    first: &mut Option<String>,
+    event: &serde_json::Value,
+    strict: bool,
+) -> Result<(), AppError> {
+    let Some(id) = event
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Ok(());
+    };
+
+    match first {
+        None => *first = Some(id.to_owned()),
+        Some(previous) if strict && previous != id => {
+            return Err(AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Inconsistent upstream stream ID".to_string(),
+                error_type: "upstream_stream_error".to_string(),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Normalize OpenAI-compat chat completion streaming chunks emitted by upstream
 /// reasoning parsers that use the non-standard `delta.reasoning` field
 /// (vLLM `qwen3` parser as of v0.10) so downstream clients see the standard
@@ -3544,6 +3221,22 @@ pub(crate) fn normalize_chat_chunk(val: &mut serde_json::Value) {
     }
 }
 
+#[derive(Debug)]
+struct ChunkTransformError {
+    emitted: Bytes,
+    #[allow(dead_code)]
+    error: AppError,
+}
+
+impl ChunkTransformError {
+    fn new(output: String, error: AppError) -> Self {
+        Self {
+            emitted: Bytes::from(output),
+            error,
+        }
+    }
+}
+
 /// Line-buffered SSE transformer that handles data split across chunk boundaries.
 /// Always normalizes chat completion chunks (`delta.reasoning` → `delta.reasoning_content`,
 /// reasoning count mirrored into `usage.completion_tokens_details`)
@@ -3555,7 +3248,19 @@ struct SseTransformer {
     /// is only decoded once its newline has arrived.
     line_buffer: Vec<u8>,
     extra_transform: Option<crate::encryption::ChunkTransform>,
+    stream_end_transform: Option<crate::encryption::StreamEndTransform>,
     served_model: Option<String>,
+    default_object: &'static str,
+    last_meta: crate::encryption::StreamEndMetadata,
+    error_seen: bool,
+    terminal_emitted: bool,
+    clean_end_emitted: bool,
+    aborted: bool,
+    /// Trailing newline count emitted so far (clamped to 2; starts at 2 because
+    /// start-of-stream is a valid SSE record boundary). Ensures synthetic v4
+    /// terminal frames (`encrypted_end`/`encrypted_abort`) always start on a
+    /// clean record boundary even after partial/unterminated upstream chunks.
+    trailing_newlines: u8,
 }
 
 impl SseTransformer {
@@ -3563,8 +3268,42 @@ impl SseTransformer {
         Self {
             line_buffer: Vec::new(),
             extra_transform,
+            stream_end_transform: None,
             served_model: None,
+            default_object: "chat.completion.chunk",
+            last_meta: crate::encryption::StreamEndMetadata::default(),
+            error_seen: false,
+            terminal_emitted: false,
+            clean_end_emitted: false,
+            aborted: false,
+            trailing_newlines: 2,
         }
+    }
+
+    fn push_output(&mut self, output: &mut String, text: &str) {
+        output.push_str(text);
+        for b in text.bytes() {
+            match b {
+                b'\n' => self.trailing_newlines = self.trailing_newlines.saturating_add(1).min(2),
+                b'\r' => {}
+                _ => self.trailing_newlines = 0,
+            }
+        }
+    }
+
+    fn push_record_boundary(&mut self, output: &mut String) {
+        while self.trailing_newlines < 2 {
+            output.push('\n');
+            self.trailing_newlines += 1;
+        }
+    }
+
+    fn with_stream_end_transform(
+        mut self,
+        stream_end_transform: Option<crate::encryption::StreamEndTransform>,
+    ) -> Self {
+        self.stream_end_transform = stream_end_transform;
+        self
     }
 
     fn with_served_model(mut self, served_model: Option<String>) -> Self {
@@ -3572,7 +3311,142 @@ impl SseTransformer {
         self
     }
 
+    fn with_default_object(mut self, default_object: &'static str) -> Self {
+        self.default_object = default_object;
+        self
+    }
+
+    fn is_v4(&self) -> bool {
+        self.stream_end_transform.is_some()
+    }
+
+    fn is_error_event(parsed: &serde_json::Value) -> bool {
+        extract_json_error(parsed).is_some()
+    }
+
+    fn effective_meta(&self) -> crate::encryption::StreamEndMetadata {
+        let mut meta = self.last_meta.clone();
+        if meta.object.is_none() {
+            meta.object = Some(self.default_object.to_string());
+        }
+        meta
+    }
+
+    fn capture_meta(&mut self, parsed: &serde_json::Value) -> Result<(), AppError> {
+        if Self::is_error_event(parsed) {
+            self.error_seen = true;
+            return Ok(());
+        }
+
+        let strict = self.is_v4();
+        observe_stream_id(&mut self.last_meta.id, parsed, strict)?;
+        if let Some(obj) = parsed.get("object").and_then(|v| v.as_str()) {
+            self.last_meta.object = Some(obj.to_string());
+        }
+        if let Some(created) = parsed.get("created").and_then(|v| v.as_i64()) {
+            self.last_meta.created = Some(created);
+        }
+        if let Some(model) = parsed.get("model").and_then(|v| v.as_str()) {
+            self.last_meta.model = Some(model.to_string());
+        }
+        Ok(())
+    }
+
+    fn emit_stream_end_if_needed(&mut self, output: &mut String) -> Result<(), AppError> {
+        if self.error_seen || self.aborted || self.terminal_emitted {
+            return Ok(());
+        }
+        if let Some(ref end_tx) = self.stream_end_transform {
+            let meta = self.effective_meta();
+            let end_value = end_tx.build_end(&meta)?;
+            let serialized =
+                serde_json::to_string(&end_value).map_err(|e| AppError::Internal(e.into()))?;
+            self.push_record_boundary(output);
+            output.push_str("data: ");
+            output.push_str(&serialized);
+            output.push_str("\n\n");
+            self.trailing_newlines = 2;
+            self.terminal_emitted = true;
+            self.clean_end_emitted = true;
+        }
+        Ok(())
+    }
+
+    fn emit_stream_abort_if_needed(
+        &mut self,
+        parsed_err: &serde_json::Value,
+        output: &mut String,
+    ) -> Result<bool, AppError> {
+        let Some(ref end_tx) = self.stream_end_transform else {
+            return Ok(false);
+        };
+        self.aborted = true;
+        if self.terminal_emitted {
+            return Ok(true);
+        }
+        let err_obj = extract_json_error(parsed_err).unwrap_or_else(|| parsed_err.clone());
+        let code = err_obj
+            .get("code")
+            .and_then(|v| v.as_u64())
+            .and_then(|c| u16::try_from(c).ok());
+        let err_type = err_obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("upstream_error");
+        let meta = self.effective_meta();
+        let abort_value = end_tx.build_abort(&meta, code, err_type)?;
+        let serialized =
+            serde_json::to_string(&abort_value).map_err(|e| AppError::Internal(e.into()))?;
+        self.push_record_boundary(output);
+        output.push_str("data: ");
+        output.push_str(&serialized);
+        output.push_str("\n\ndata: [DONE]\n\n");
+        self.trailing_newlines = 2;
+        self.terminal_emitted = true;
+        Ok(true)
+    }
+
+    /// Emit a single authenticated `encrypted_abort` frame followed by `[DONE]`
+    /// on any out-of-band mid-stream failure (read error, idle timeout, transform
+    /// error, or missing `[DONE]`). Returns `None` if not v4 or if a terminal
+    /// frame was already emitted.
+    fn emit_abort_bytes(&mut self, code: Option<u16>, err_type: &str) -> Option<Bytes> {
+        let end_tx = self.stream_end_transform.as_ref()?;
+        self.aborted = true;
+        if self.terminal_emitted {
+            return None;
+        }
+        let meta = self.effective_meta();
+        let abort_value = end_tx.build_abort(&meta, code, err_type).ok()?;
+        let serialized = serde_json::to_string(&abort_value).ok()?;
+        let mut out = String::new();
+        self.push_record_boundary(&mut out);
+        out.push_str("data: ");
+        out.push_str(&serialized);
+        out.push_str("\n\ndata: [DONE]\n\n");
+        self.trailing_newlines = 2;
+        self.terminal_emitted = true;
+        Some(Bytes::from(out))
+    }
+
+    fn normalize_error_message(parsed: &mut serde_json::Value) {
+        use serde_json::Value;
+
+        let message = match parsed.get("error") {
+            Some(Value::Object(_)) => parsed.pointer_mut("/error/message"),
+            Some(Value::String(_)) => parsed.get_mut("error"),
+            None | Some(Value::Null) if parsed["object"] == "error" => parsed.get_mut("message"),
+            _ => None,
+        };
+        if let Some(Value::String(message)) = message {
+            *message = sanitize_validation_errors(message);
+        }
+    }
+
     fn normalize_chunk(&self, parsed: &mut serde_json::Value) {
+        if !self.is_v4() {
+            Self::normalize_error_message(parsed);
+        }
         normalize_chat_chunk(parsed);
         if let (Some(model), Some(object)) = (&self.served_model, parsed.as_object_mut()) {
             if let Some(current) = object.get_mut("model") {
@@ -3582,54 +3456,121 @@ impl SseTransformer {
     }
 
     /// Feed raw bytes into the buffer and return all complete transformed lines.
-    /// Incomplete lines are buffered for the next call.
-    fn process_chunk(&mut self, chunk: &[u8]) -> Result<Bytes, AppError> {
+    /// Incomplete lines are buffered for the next call. On error, returns any
+    /// already-transformed output produced earlier in the same chunk so callers
+    /// can flush events whose sequence numbers have already advanced.
+    fn process_chunk(&mut self, chunk: &[u8]) -> Result<Bytes, ChunkTransformError> {
+        if self.stream_end_transform.is_some() && self.terminal_emitted {
+            return Ok(Bytes::new());
+        }
         self.line_buffer.extend_from_slice(chunk);
 
         let mut output = String::new();
+        let strict_encrypted_sse = self.stream_end_transform.is_some();
 
         while let Some(newline_pos) = self.line_buffer.iter().position(|&b| b == b'\n') {
             // Extract the complete line including the newline. Only a complete
             // line is decoded, so a character split across chunks is whole here.
             let line_bytes: Vec<u8> = self.line_buffer.drain(..=newline_pos).collect();
-            let full_line = String::from_utf8(line_bytes).map_err(|e| {
-                AppError::Internal(anyhow::anyhow!(
-                    "Received invalid UTF-8 in SSE stream: {}",
-                    e.utf8_error()
-                ))
-            })?;
+            let full_line = match String::from_utf8(line_bytes) {
+                Ok(line) => line,
+                Err(e) => {
+                    return Err(ChunkTransformError::new(
+                        output,
+                        AppError::Internal(anyhow::anyhow!(
+                            "Received invalid UTF-8 in SSE stream: {}",
+                            e.utf8_error()
+                        )),
+                    ));
+                }
+            };
 
             let trimmed = full_line.trim_end_matches(['\n', '\r']);
+            if strict_encrypted_sse && self.terminal_emitted {
+                // Once a complete v4 terminal pair (`encrypted_end` + `[DONE]\n\n`
+                // or `encrypted_abort` + `[DONE]\n\n`) has been emitted, discard
+                // any trailing bytes or blank lines from the upstream stream.
+                continue;
+            }
             let data = trimmed
                 .strip_prefix("data: ")
                 .or_else(|| trimmed.strip_prefix("data:"));
 
             if let Some(data) = data {
                 let data = data.trim();
-                if !data.is_empty() && data != "[DONE]" {
-                    // This is a JSON data line — must transform or fail
-                    let mut parsed: serde_json::Value =
-                        serde_json::from_str(data).map_err(|e| {
-                            AppError::Internal(anyhow::anyhow!(
-                                "Failed to parse SSE data line: {e}"
-                            ))
-                        })?;
-                    self.normalize_chunk(&mut parsed);
-                    if let Some(ref extra) = self.extra_transform {
-                        (extra)(&mut parsed)?;
+                if data == "[DONE]" {
+                    if let Err(err) = self.emit_stream_end_if_needed(&mut output) {
+                        return Err(ChunkTransformError::new(output, err));
                     }
-                    let re_serialized =
-                        serde_json::to_string(&parsed).map_err(|e| AppError::Internal(e.into()))?;
-                    output.push_str("data: ");
-                    output.push_str(&re_serialized);
-                    // Preserve the original line ending
+                    if strict_encrypted_sse {
+                        // Emit a complete canonical `[DONE]\n\n` record regardless
+                        // of whether upstream split the blank separator across chunks.
+                        self.push_record_boundary(&mut output);
+                        self.push_output(&mut output, "data: [DONE]\n\n");
+                        self.terminal_emitted = true;
+                        break;
+                    }
+                    self.push_output(&mut output, &full_line);
+                    continue;
+                }
+                if !data.is_empty() {
+                    let mut parsed: serde_json::Value = match serde_json::from_str(data) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            return Err(ChunkTransformError::new(
+                                output,
+                                AppError::Internal(anyhow::anyhow!(
+                                    "Failed to parse SSE data line: {e}"
+                                )),
+                            ));
+                        }
+                    };
+                    self.normalize_chunk(&mut parsed);
+                    if let Err(err) = self.capture_meta(&parsed) {
+                        return Err(ChunkTransformError::new(output, err));
+                    }
                     let ending = &full_line[trimmed.len()..];
-                    output.push_str(ending);
+                    if Self::is_error_event(&parsed) {
+                        match self.emit_stream_abort_if_needed(&parsed, &mut output) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(err) => return Err(ChunkTransformError::new(output, err)),
+                        }
+                    }
+                    if let Some(ref extra) = self.extra_transform {
+                        if let Err(err) = (extra)(&mut parsed) {
+                            return Err(ChunkTransformError::new(output, err));
+                        }
+                    }
+                    let re_serialized = match serde_json::to_string(&parsed) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Err(ChunkTransformError::new(
+                                output,
+                                AppError::Internal(e.into()),
+                            ));
+                        }
+                    };
+                    self.push_output(&mut output, "data: ");
+                    self.push_output(&mut output, &re_serialized);
+                    self.push_output(&mut output, ending);
                     continue;
                 }
             }
-            // Pass through non-data lines, empty lines, and [DONE]
-            output.push_str(&full_line);
+            if strict_encrypted_sse && !trimmed.is_empty() {
+                // Under E2EE v4, never forward arbitrary non-data lines out of the TEE.
+                if trimmed.starts_with(':') {
+                    continue;
+                }
+                return Err(ChunkTransformError::new(
+                    output,
+                    AppError::Internal(anyhow::anyhow!(
+                        "Unexpected non-data SSE line in encrypted stream"
+                    )),
+                ));
+            }
+            // Pass through non-data lines and empty lines
+            self.push_output(&mut output, &full_line);
         }
 
         Ok(Bytes::from(output))
@@ -3641,9 +3582,13 @@ impl SseTransformer {
     /// forwarded so the signature hash (which covers all raw bytes) matches
     /// what the client receives.
     fn flush(&mut self) -> Result<Bytes, AppError> {
-        if self.line_buffer.is_empty() {
+        if self.line_buffer.is_empty()
+            || (self.stream_end_transform.is_some() && self.terminal_emitted)
+        {
+            self.line_buffer.clear();
             return Ok(Bytes::new());
         }
+        let strict_encrypted_sse = self.stream_end_transform.is_some();
         let remaining = String::from_utf8(std::mem::take(&mut self.line_buffer)).map_err(|e| {
             AppError::Internal(anyhow::anyhow!(
                 "Received invalid UTF-8 in SSE stream: {}",
@@ -3657,23 +3602,50 @@ impl SseTransformer {
 
         if let Some(data) = data {
             let data = data.trim();
-            if !data.is_empty() && data != "[DONE]" {
+            if data == "[DONE]" {
+                let mut output = String::new();
+                self.emit_stream_end_if_needed(&mut output)?;
+                if strict_encrypted_sse {
+                    self.push_record_boundary(&mut output);
+                    self.push_output(&mut output, "data: [DONE]\n\n");
+                    self.terminal_emitted = true;
+                } else {
+                    self.push_output(&mut output, &remaining);
+                }
+                return Ok(Bytes::from(output));
+            }
+            if !data.is_empty() {
                 let mut parsed: serde_json::Value = serde_json::from_str(data).map_err(|e| {
                     AppError::Internal(anyhow::anyhow!("Failed to parse SSE data line: {e}"))
                 })?;
                 self.normalize_chunk(&mut parsed);
+                self.capture_meta(&parsed)?;
+                let mut output = String::new();
+                let ending = &remaining[trimmed.len()..];
+                if Self::is_error_event(&parsed)
+                    && self.emit_stream_abort_if_needed(&parsed, &mut output)?
+                {
+                    return Ok(Bytes::from(output));
+                }
                 if let Some(ref extra) = self.extra_transform {
                     (extra)(&mut parsed)?;
                 }
                 let re_serialized =
                     serde_json::to_string(&parsed).map_err(|e| AppError::Internal(e.into()))?;
-                let mut output = String::from("data: ");
-                output.push_str(&re_serialized);
-                output.push_str(&remaining[trimmed.len()..]);
+                self.push_output(&mut output, "data: ");
+                self.push_output(&mut output, &re_serialized);
+                self.push_output(&mut output, ending);
                 return Ok(Bytes::from(output));
             }
         }
-        Ok(Bytes::from(remaining))
+        if strict_encrypted_sse && !trimmed.is_empty() {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "Unexpected trailing non-data bytes in encrypted SSE stream"
+            )));
+        }
+        let mut output = String::new();
+        self.push_output(&mut output, &remaining);
+        Ok(Bytes::from(output))
     }
 }
 
@@ -3786,14 +3758,13 @@ async fn proxy_multipart_request_inner(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = provider_tee_signed_text(&opts.model_name, request_sha256, &response_sha256);
-    let signed = opts.signing.sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, request_sha256, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &response_id,
@@ -3801,8 +3772,7 @@ async fn proxy_multipart_request_inner(
         signature_owner(opts.usage_reporter.as_ref()),
     );
 
-    record_completed_request_for(
-        opts.model_label,
+    record_completed_request(
         opts.tracing_ids.as_ref(),
         &opts.model_name,
         &response_id,
@@ -3951,14 +3921,13 @@ pub(crate) async fn sign_and_cache_json_response(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = provider_tee_signed_text(&opts.model_name, request_sha256, &response_sha256);
-    let signed = opts.signing.sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, request_sha256, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &chat_id,
@@ -3967,8 +3936,7 @@ pub(crate) async fn sign_and_cache_json_response(
     );
 
     if let Some(completion) = completion {
-        record_completed_request_for(
-            opts.model_label,
+        record_completed_request(
             opts.tracing_ids.as_ref(),
             &opts.model_name,
             &chat_id,
@@ -4021,6 +3989,7 @@ pub struct SseParser {
     utf8_carry: Vec<u8>,
     pub chat_id: Option<String>,
     pub seen_done: bool,
+    stop_at_done: bool,
     /// Whether the stream has emitted client-visible generation progress.
     /// A role-only chat chunk is metadata, not progress: vLLM emits it before
     /// hidden reasoning and may then remain byte-silent for an unbounded time.
@@ -4050,6 +4019,7 @@ impl SseParser {
             utf8_carry: Vec::new(),
             chat_id: None,
             seen_done: false,
+            stop_at_done: false,
             seen_generation_progress: false,
             seen_generation_output: false,
             usage: None,
@@ -4065,6 +4035,9 @@ impl SseParser {
     }
 
     pub fn process_chunk(&mut self, chunk: &[u8]) -> bool {
+        if self.stop_at_done && self.seen_done {
+            return false;
+        }
         push_utf8_chunk(&mut self.line_buffer, &mut self.utf8_carry, chunk);
 
         let mut chunk_has_generation_progress = false;
@@ -4105,7 +4078,9 @@ impl SseParser {
                     let id = if self.chat_id.is_none() {
                         parsed
                             .get("id")
-                            .and_then(|id| id.as_str().map(String::from))
+                            .and_then(|id| id.as_str())
+                            .filter(|id| !id.trim().is_empty())
+                            .map(String::from)
                     } else {
                         None
                     };
@@ -4143,7 +4118,7 @@ impl SseParser {
                                 })
                             });
                     let error_event = if self.error_event.is_none() {
-                        parsed.get("error").filter(|e| e.is_object()).cloned()
+                        extract_json_error(&parsed)
                     } else {
                         None
                     };
@@ -4161,6 +4136,11 @@ impl SseParser {
 
             if is_done {
                 self.seen_done = true;
+                if self.stop_at_done {
+                    self.line_buffer.clear();
+                    self.utf8_carry.clear();
+                    break;
+                }
             }
             if let Some(id) = extracted_id {
                 self.chat_id = Some(id);
@@ -4199,7 +4179,7 @@ impl SseParser {
 /// this excludes errors, usage-only chunks, `finish_reason`-only chunks and
 /// unknown schemas, so it marks the first token rather than any activity.
 fn sse_value_has_generation_output(value: &serde_json::Value) -> bool {
-    if value.get("error").is_some_and(|error| !error.is_null()) {
+    if extract_json_error(value).is_some() {
         return false;
     }
     let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) else {
@@ -4415,21 +4395,18 @@ mod tests {
     ) -> UsageReporter {
         UsageReporter {
             http_client: reqwest::Client::new(),
-            cloud_api_url: Some("http://cloud-api.invalid".to_string()),
+            cloud_api_url: "http://cloud-api.invalid".to_string(),
             model_name: "test-model".to_string(),
             cloud_api_usage_token: usage_token.map(String::from),
             org_id: org_id.map(String::from),
             workspace_id: workspace_id.map(String::from),
             api_key_id: api_key_id.map(String::from),
-            discount_to_user: None,
-            model_label: None,
             request_id: Some("550e8400-e29b-41d4-a716-446655440000".to_string()),
             request_source: RequestSource {
                 auth_path: AuthPath::CloudApiKey,
                 ingress_route: IngressRouteKind::Canonical,
                 caller: crate::auth::CALLER_API_KEY,
             },
-            delivery: Default::default(),
         }
     }
 
@@ -4466,92 +4443,30 @@ mod tests {
         assert!(!reporter_with(None, None, None, None).can_use_service_token_path());
     }
 
-    /// The reporter's cloud-api URL is required over HTTP and not over SQS.
     #[test]
-    fn the_reporter_gate_needs_cloud_api_only_over_http() {
-        assert!(may_report(Some("https://cloud"), true));
-        assert!(!may_report(None, true));
-        assert!(may_report(None, false));
-        assert!(may_report(Some("https://cloud"), false));
-    }
+    fn complete_usage_body_adds_the_identity_only() {
+        let mut body = build_usage_body(
+            &UsageType::ChatCompletion,
+            &serde_json::json!({"usage": {"prompt_tokens": 12, "completion_tokens": 7}}),
+            "test-model",
+            "chatcmpl-1",
+        )
+        .unwrap();
+        let reporter = reporter_with(Some("tok"), Some("org"), Some("ws"), Some("key"));
 
-    /// The SQS transport sends to the queue: it needs neither cloud-api's URL
-    /// nor its usage token, but the identity of the report is still required.
-    /// The HTTP transport keeps requiring the token.
-    #[test]
-    fn the_sqs_transport_reports_without_cloud_api_url_or_usage_token() {
-        use crate::usage_report::{
-            SqsSettings, UsageReportDelivery, UsageReportPolicy, UsageReportTransport,
-        };
-        let sqs = UsageReportDelivery::for_transport(
-            UsageReportPolicy::default(),
-            &UsageReportTransport::Sqs(SqsSettings {
-                queue_url: "https://sqs.example/123/usage".to_string(),
-                region: "us-east-1".to_string(),
-                endpoint: None,
-                credentials_url: "http://127.0.0.1:9".to_string(),
-            }),
-        );
-        let mut queued = reporter_with(None, Some("org"), Some("ws"), Some("key"));
-        queued.cloud_api_url = None;
-        queued.delivery = sqs;
-        assert!(queued.can_use_service_token_path());
-
-        let mut without_identity = queued.clone();
-        without_identity.org_id = None;
-        assert!(!without_identity.can_use_service_token_path());
-
-        let http = reporter_with(None, Some("org"), Some("ws"), Some("key"));
-        assert!(http.delivery.is_http());
-        assert!(!http.can_use_service_token_path());
-    }
-
-    #[test]
-    fn complete_usage_body_adds_identity_and_the_configured_discount() {
-        let usage = || {
-            build_usage_body(
-                &UsageType::ChatCompletion,
-                &serde_json::json!({"usage": {"prompt_tokens": 12, "completion_tokens": 7}}),
-                "test-model",
-                "chatcmpl-1",
-            )
-            .unwrap()
-        };
-        let mut reporter = reporter_with(Some("tok"), Some("org"), Some("ws"), Some("key"));
-
-        // No discount configured: identity only, no `discount_to_user` at all.
-        let mut body = usage();
         complete_usage_body(&reporter, &mut body).unwrap();
         assert_eq!(body["organization_id"], "org");
         assert_eq!(body["workspace_id"], "ws");
         assert_eq!(body["api_key_id"], "key");
         assert!(body.get("discount_to_user").is_none(), "{body}");
-
-        // Configured: a top-level JSON number next to the identity, and the
-        // usage itself untouched (cloud-api applies it after pricing).
-        reporter.discount_to_user = Some(0.15);
-        let mut body = usage();
-        complete_usage_body(&reporter, &mut body).unwrap();
-        assert_eq!(body["organization_id"], "org");
-        assert_eq!(body["workspace_id"], "ws");
-        assert_eq!(body["api_key_id"], "key");
-        assert!(body["discount_to_user"].is_f64(), "{body}");
-        assert_eq!(body["discount_to_user"].as_f64(), Some(0.15));
         assert_eq!(body["input_tokens"], 12);
         assert_eq!(body["output_tokens"], 7);
         assert_eq!(body["id"], "chatcmpl-1");
-        assert!(
-            serde_json::to_string(&body)
-                .unwrap()
-                .contains(r#""discount_to_user":0.15"#),
-            "{body}"
-        );
     }
 
     #[test]
     fn complete_usage_body_refuses_a_body_that_is_not_an_object() {
-        let mut reporter = reporter_with(Some("tok"), Some("org"), Some("ws"), Some("key"));
-        reporter.discount_to_user = Some(0.15);
+        let reporter = reporter_with(Some("tok"), Some("org"), Some("ws"), Some("key"));
         for (mut body, kind) in [
             (serde_json::Value::Null, "null"),
             (serde_json::json!(true), "bool"),
@@ -4597,17 +4512,9 @@ mod tests {
             UsageReportOutcome::InvalidBody,
             UsageReportOutcome::MissingBillableUsage,
             UsageReportOutcome::MissingResponseId,
-            UsageReportOutcome::QueueFull,
-            UsageReportOutcome::DeadlineExceeded,
-            UsageReportOutcome::SqsThrottled,
-            UsageReportOutcome::SqsDenied,
-            UsageReportOutcome::SqsInvalid,
-            UsageReportOutcome::Sqs5xx,
-            UsageReportOutcome::SqsCredentials,
-            UsageReportOutcome::SqsUnknown,
         ]
         .map(UsageReportOutcome::as_label);
-        assert_eq!(labels.len(), 20);
+        assert_eq!(labels.len(), 12);
         assert!(labels.iter().all(|label| !label.is_empty()));
     }
 
@@ -4647,6 +4554,13 @@ mod tests {
         assert_eq!(body["duration_seconds"], 2);
         assert_eq!(body["id"], "trans-1");
 
+        for duration in [serde_json::json!(1.25), serde_json::json!("1.25")] {
+            let resp = serde_json::json!({"text": "synthetic", "duration": duration});
+            let body = build_usage_body(&UsageType::AudioTranscription, &resp, "m", "trans-2")
+                .expect("verbose transcription duration is billable");
+            assert_eq!(body["duration_seconds"], 2);
+        }
+
         for seconds in [0.0, -1.0, f64::MAX] {
             let resp = serde_json::json!({"usage": {"type": "duration", "seconds": seconds}});
             assert!(build_usage_body(&UsageType::AudioTranscription, &resp, "m", "x").is_none());
@@ -4661,6 +4575,23 @@ mod tests {
         assert!(build_usage_body(
             &UsageType::AudioTranscription,
             &serde_json::json!({"usage": {"type": "tokens", "seconds": 1}}),
+            "m",
+            "x"
+        )
+        .is_none());
+        for duration in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!("NaN"),
+            serde_json::json!("not-a-number"),
+            serde_json::json!(i32::MAX as f64 + 1.0),
+        ] {
+            let resp = serde_json::json!({"duration": duration});
+            assert!(build_usage_body(&UsageType::AudioTranscription, &resp, "m", "x").is_none());
+        }
+        assert!(build_usage_body(
+            &UsageType::AudioTranscription,
+            &serde_json::json!({"duration": 1, "usage": {"type": "tokens", "seconds": 1}}),
             "m",
             "x"
         )
@@ -4706,68 +4637,6 @@ mod tests {
             );
             assert_eq!(body["id"], "id-3");
         }
-    }
-
-    /// The election has to be decided by the channel, not by the timer: a
-    /// verdict handed over before the close is served, anything later is not.
-    #[test]
-    fn a_verdict_sent_before_the_deadline_election_wins_it() {
-        let (start_tx, mut start_rx) = tokio::sync::oneshot::channel::<Result<(), AppError>>();
-        let refused = std::sync::atomic::AtomicBool::new(false);
-        start_tx.send(Ok(())).expect("the receiver is alive");
-
-        assert!(matches!(
-            elect_over_deadline(&mut start_rx, &refused),
-            Some(Ok(()))
-        ));
-        // The flag is set eagerly; the task only acts on it when its hand-off
-        // failed, which this one did not.
-        assert!(refused.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn a_refused_deadline_election_fails_every_later_hand_off() {
-        let (start_tx, mut start_rx) = tokio::sync::oneshot::channel::<Result<(), AppError>>();
-        let refused = std::sync::atomic::AtomicBool::new(false);
-
-        assert!(elect_over_deadline(&mut start_rx, &refused).is_none());
-        // Whatever the task does next it cannot deliver a verdict, and the
-        // failure is exactly where it reads the refusal.
-        assert!(start_tx.send(Ok(())).is_err());
-        assert!(refused.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn first_token_deadline_refusal_is_a_counted_429() {
-        let deadline = FirstTokenDeadline {
-            started_at: std::time::Instant::now(),
-            budget: std::time::Duration::from_millis(8_500),
-            estimated_tokens: 1_234,
-            retry_after_secs: 2,
-            model: None,
-        };
-        assert!(deadline.remaining().is_some());
-
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let refusal = metrics::with_local_recorder(&recorder, || deadline.refusal());
-        assert!(
-            handle
-                .render()
-                .contains("first_token_deadline_refusals_total 1"),
-            "{}",
-            handle.render()
-        );
-
-        let response = axum::response::IntoResponse::into_response(refusal);
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()),
-            Some("2")
-        );
     }
 
     #[test]
@@ -4836,25 +4705,20 @@ mod tests {
             cache,
             id_prefix: "test".to_string(),
             model_name: "test-model".to_string(),
-            model_label: None,
-            model_request: None,
             usage_reporter: None,
             usage_type: UsageType::default(),
             request_hash: None,
             response_transform: None,
             chunk_transform: None,
+            stream_end_transform: None,
+            replay_enc: None,
             backend_guard: None,
             stream_idle_timeout_secs: 0,
-            sse_keepalive_secs: 0,
             map_queue_full_to_429: false,
-            stream_error_peek_ms: 0,
-            stream_commit_ms: 0,
             response_shape: ResponseShape::default(),
             tracing_ids: None,
             upstream_data_parallel_rank: None,
-            admission: None,
             connect_failover: None,
-            first_token_deadline: None,
         }
     }
 
@@ -5134,49 +4998,18 @@ mod tests {
 
     #[tokio::test]
     async fn direct_usage_is_submitted_only_after_response_construction() {
-        use crate::usage_report::{
-            AttemptLog, Job, Refused, SendOutcome, TransportKind, UsageReportDelivery, UsageSender,
-        };
-        use futures_util::future::BoxFuture;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cloud_api = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/v1/internal/usage"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&cloud_api)
+            .await;
+        let reports = || async { cloud_api.received_requests().await.unwrap().len() };
+        // Long enough for a submitted report to reach the mock.
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(200));
 
-        struct CountPrepared(Arc<AtomicUsize>);
-
-        impl UsageSender for CountPrepared {
-            fn kind(&self) -> TransportKind {
-                TransportKind::Http
-            }
-
-            fn prepare(&self, _job: &mut Job) -> Result<(), Refused> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-
-            fn send<'a>(
-                &'a self,
-                _job: &'a Job,
-                _timeout: std::time::Duration,
-            ) -> BoxFuture<'a, (SendOutcome, AttemptLog)> {
-                Box::pin(async {
-                    (
-                        SendOutcome::Accepted,
-                        AttemptLog {
-                            answer: Ok(reqwest::StatusCode::OK),
-                            outcome: UsageReportOutcome::Accepted,
-                            duration: std::time::Duration::ZERO,
-                        },
-                    )
-                })
-            }
-        }
-
-        let prepared = Arc::new(AtomicUsize::new(0));
         let mut reporter =
             reporter_with(Some("token"), Some("org"), Some("workspace"), Some("key"));
-        reporter.delivery = UsageReportDelivery::with_sender(
-            Default::default(),
-            Arc::new(CountPrepared(prepared.clone())),
-        );
+        reporter.cloud_api_url = cloud_api.uri();
         let body = br#"{"id":"resp-test","usage":{"prompt_tokens":2,"completion_tokens":1}}"#;
         let request_sha256 = hex::encode(Sha256::digest(b"synthetic request"));
 
@@ -5188,7 +5021,8 @@ mod tests {
         let result =
             sign_and_cache_json_response(body, &request_sha256, opts, StatusCode::OK, None).await;
         assert!(matches!(result, Err(AppError::BadRequest(_))));
-        assert_eq!(prepared.load(Ordering::SeqCst), 0);
+        settle().await;
+        assert_eq!(reports().await, 0);
 
         let mut opts = test_proxy_opts();
         opts.usage_reporter = Some(reporter);
@@ -5198,23 +5032,21 @@ mod tests {
                 .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get("inference-id").is_some());
-        assert_eq!(prepared.load(Ordering::SeqCst), 1);
+        settle().await;
+        assert_eq!(reports().await, 1);
     }
 
-    /// A client that is gone before the upstream answers is a disconnect, in
-    /// list mode too: an upstream failure that then arrives for it is not a
-    /// failed stream of its model.
+    /// An upstream failure for a client that is already gone has no status
+    /// left to carry it: it is counted as a late error.
     #[tokio::test]
-    async fn an_upstream_failure_for_a_client_that_already_left_is_not_a_stream_error() {
+    async fn an_upstream_failure_for_a_client_that_already_left_is_a_late_error() {
         use std::future::Future;
 
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
 
-        let mut opts = test_proxy_opts();
-        opts.model_request =
-            crate::model_metrics::ModelRequest::of(Some("org/model-a"), "/v1/chat/completions");
+        let opts = test_proxy_opts();
         let client = reqwest::Client::new();
         // Not a URL, so the upstream attempt fails the first time it is
         // polled: nothing here depends on a socket or on timing.
@@ -5244,11 +5076,6 @@ mod tests {
         }
         let rendered = handle.render();
         assert!(rendered.contains(late_error), "{rendered}");
-        // ... and not a stream error of the model: nobody was sent a 200.
-        assert!(
-            !rendered.contains("inference_proxy_model_stream_errors_total"),
-            "{rendered}"
-        );
     }
 
     /// Verifies that the streaming task exits promptly when the client disconnects
@@ -5840,6 +5667,23 @@ data: [DONE]
     }
 
     #[test]
+    fn v4_metadata_ignores_ids_after_done_at_every_split() {
+        let stream = b"data: [DONE]\r\n\r\ndata: {\"id\":\"late\"}\n\n";
+
+        for split in 0..=stream.len() {
+            let mut parser = SseParser::new();
+            parser.stop_at_done = true;
+
+            parser.process_chunk(&stream[..split]);
+            parser.process_chunk(&stream[split..]);
+            parser.finish();
+
+            assert!(parser.seen_done);
+            assert!(parser.chat_id.is_none());
+        }
+    }
+
+    #[test]
     fn test_sse_parser_done_split_across_chunks() {
         let mut parser = SseParser::new();
         parser.process_chunk(b"data: {\"id\":\"chat-2\"}\n\ndata: [DO");
@@ -6168,6 +6012,60 @@ data: [DONE]
     }
 
     #[test]
+    fn test_sse_transformer_normalizes_error_messages_on_complete_and_flushed_lines() {
+        use serde_json::json;
+
+        let message = concat!(
+            "{'type': 'value_error', 'msg': 'Invalid <io.BytesIO object at 0xABC>', ",
+            "'input': 1, 'ctx': {}}"
+        );
+        let error = json!({
+            "object": "error", "message": message, "type": "BadRequestError",
+            "code": 400, "param": "<Reader at 0xAB>"
+        });
+        for (event, field) in [
+            (json!({"error": error}), "/error/message"),
+            (json!({"error": message}), "/error"),
+            (
+                json!({"object": "error", "error": null, "message": message}),
+                "/message",
+            ),
+            (error, "/message"),
+        ] {
+            let line = format!("data: {event}");
+            let mut expected = event;
+            *expected.pointer_mut(field).unwrap() = json!("  value_error: Invalid <object>");
+
+            let mut complete = SseTransformer::new(None);
+            let out = complete
+                .process_chunk(format!("{line}\n\n").as_bytes())
+                .unwrap();
+            assert_eq!(out, format!("data: {expected}\n\n"));
+
+            let mut buffered = SseTransformer::new(None);
+            assert!(buffered.process_chunk(line.as_bytes()).unwrap().is_empty());
+            assert_eq!(buffered.flush().unwrap(), format!("data: {expected}"));
+        }
+    }
+
+    #[test]
+    fn test_sse_transformer_preserves_completion_text_and_non_string_errors() {
+        use serde_json::json;
+
+        let text = "<io.BytesIO object at 0xABC>";
+        for event in [
+            json!({"choices": [{"delta": {"content": text, "reasoning_content": text}}]}),
+            json!({"object": "error", "error": {"message": 42}, "message": text}),
+            json!({"object": "error", "error": false, "message": text}),
+            json!({"object": "error", "message": [text]}),
+        ] {
+            let line = format!("data: {event}\n\n");
+            let mut transformer = SseTransformer::new(None);
+            assert_eq!(transformer.process_chunk(line.as_bytes()).unwrap(), line);
+        }
+    }
+
+    #[test]
     fn direct_stream_chunks_echo_the_served_model() {
         let mut transformer =
             SseTransformer::new(None).with_served_model(Some("served-model".to_string()));
@@ -6404,6 +6302,197 @@ data: [DONE]
     }
 
     #[test]
+    fn test_v4_sse_transformer_normalizes_split_done_and_abort_record_boundaries() {
+        use crate::encryption::v4::{
+            decrypt_request_envelope, encrypt_request_envelope_for_client, E2eeReplayCache,
+        };
+        use crate::encryption::{EncryptionAlgo, EncryptionContext, Endpoint};
+        use crate::signing::{EcdsaContext, Ed25519Context, SigningPair};
+
+        let make_v4_transformer = |nonce_byte: u8| {
+            let signing = Arc::new(SigningPair {
+                ecdsa: EcdsaContext::from_key_bytes(&[0x11; 32]).unwrap(),
+                ed25519: Ed25519Context::from_key_bytes(&[0x22; 32]).unwrap(),
+            });
+            let server_pub = signing.ed25519.signing_address_bytes.clone();
+            let client_pub = Ed25519Context::from_key_bytes(&[0x33; 32])
+                .unwrap()
+                .signing_address_bytes;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let (ct, _) = encrypt_request_envelope_for_client(
+                &serde_json::json!({"model": "test-model", "stream": true, "messages": []}),
+                Endpoint::ChatCompletions,
+                "test-model",
+                true,
+                EncryptionAlgo::Ed25519,
+                &server_pub,
+                &client_pub,
+                now,
+                [nonce_byte; 16],
+            )
+            .unwrap();
+            let mut body = serde_json::json!({
+                "model": "test-model",
+                "stream": true,
+                "encrypted_request": ct,
+            });
+            let ctx = EncryptionContext {
+                algo: EncryptionAlgo::Ed25519,
+                client_pub_key: client_pub,
+                pq_bundle: None,
+                version: 4,
+                encrypt_all_fields: true,
+            };
+            let replay = E2eeReplayCache::new();
+            let session = decrypt_request_envelope(
+                &mut body,
+                Endpoint::ChatCompletions,
+                &ctx,
+                &signing,
+                &replay,
+            )
+            .unwrap();
+            let (chunk_tx, end_tx) = crate::encryption::make_active_stream_transforms(
+                Endpoint::ChatCompletions,
+                crate::encryption::ActiveEncryption {
+                    ctx,
+                    v4: Some(session),
+                },
+                signing,
+            );
+            SseTransformer::new(Some(chunk_tx)).with_stream_end_transform(end_tx)
+        };
+
+        // 1. Split `data: [DONE]\n` and `\n` across chunks must still emit a
+        // complete `[DONE]\n\n` record and ignore the trailing blank chunk.
+        let mut tx_split = make_v4_transformer(1);
+        let p1 = tx_split
+            .process_chunk(b"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+            .unwrap();
+        let p2 = tx_split.process_chunk(b"data: [DONE]\n").unwrap();
+        let p3 = tx_split.process_chunk(b"\n").unwrap();
+        let full = format!(
+            "{}{}{}",
+            std::str::from_utf8(&p1).unwrap(),
+            std::str::from_utf8(&p2).unwrap(),
+            std::str::from_utf8(&p3).unwrap()
+        );
+        assert!(p3.is_empty());
+        assert!(
+            full.ends_with("\n\ndata: [DONE]\n\n"),
+            "split [DONE] must emit complete record: {full:?}"
+        );
+        let records: Vec<&str> = full.split("\n\n").filter(|r| !r.is_empty()).collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2], "data: [DONE]");
+
+        // 2. Unterminated `data: [DONE]` flushed at EOF must emit complete `[DONE]\n\n`.
+        let mut tx_eof_done = make_v4_transformer(2);
+        let _ = tx_eof_done.process_chunk(b"data: [DONE]").unwrap();
+        let flushed = tx_eof_done.flush().unwrap();
+        let flushed_str = std::str::from_utf8(&flushed).unwrap();
+        assert!(
+            flushed_str.ends_with("\n\ndata: [DONE]\n\n"),
+            "flushed [DONE] must end with complete SSE terminator: {flushed_str:?}"
+        );
+
+        // 3. Abort after `data: {...}\n` (missing blank separator) must insert a
+        // blank separator so the encrypted event and encrypted_abort do not merge.
+        let mut tx_half_sep = make_v4_transformer(3);
+        let ev = tx_half_sep
+            .process_chunk(b"data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n")
+            .unwrap();
+        let abort = tx_half_sep
+            .emit_abort_bytes(Some(502), "upstream_error")
+            .unwrap();
+        let combined = format!(
+            "{}{}",
+            std::str::from_utf8(&ev).unwrap(),
+            std::str::from_utf8(&abort).unwrap()
+        );
+        let records: Vec<&str> = combined.split("\n\n").filter(|r| !r.is_empty()).collect();
+        assert_eq!(
+            records.len(),
+            3,
+            "expected 3 distinct SSE records: {combined:?}"
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(
+            records[0].strip_prefix("data: ").unwrap()
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<serde_json::Value>(
+            records[1].strip_prefix("data: ").unwrap()
+        )
+        .is_ok());
+        assert_eq!(records[2], "data: [DONE]");
+
+        // 4. Abort after `flush()` emitted an unterminated event (no newline at all).
+        let mut tx_no_nl = make_v4_transformer(4);
+        let _ = tx_no_nl
+            .process_chunk(
+                b"data: {\"id\":\"c3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}]}",
+            )
+            .unwrap();
+        let ev = tx_no_nl.flush().unwrap();
+        let abort = tx_no_nl
+            .emit_abort_bytes(Some(502), "upstream_stream_incomplete")
+            .unwrap();
+        let combined = format!(
+            "{}{}",
+            std::str::from_utf8(&ev).unwrap(),
+            std::str::from_utf8(&abort).unwrap()
+        );
+        let records: Vec<&str> = combined.split("\n\n").filter(|r| !r.is_empty()).collect();
+        assert_eq!(
+            records.len(),
+            3,
+            "expected 3 distinct SSE records: {combined:?}"
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(
+            records[0].strip_prefix("data: ").unwrap()
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<serde_json::Value>(
+            records[1].strip_prefix("data: ").unwrap()
+        )
+        .is_ok());
+        assert_eq!(records[2], "data: [DONE]");
+
+        // 5. An upstream error (complete or buffered at EOF) produces a single
+        // encrypted abort followed by [DONE] without exposing the raw error.
+        let error = serde_json::json!({"error": {
+            "message": "Invalid <io.BytesIO object at 0xABC>", "type": "BadRequestError", "code": 400
+        }});
+        for (nonce, buffered) in [(5, false), (6, true)] {
+            let mut tx_error = make_v4_transformer(nonce);
+            let out = if buffered {
+                assert!(tx_error
+                    .process_chunk(format!("data: {error}").as_bytes())
+                    .unwrap()
+                    .is_empty());
+                tx_error.flush().unwrap()
+            } else {
+                tx_error
+                    .process_chunk(format!("data: {error}\n\n").as_bytes())
+                    .unwrap()
+            };
+            let out_str = std::str::from_utf8(&out).unwrap();
+            assert!(!out_str.contains("BytesIO"));
+            let frame = out_str
+                .strip_prefix("data: ")
+                .unwrap()
+                .strip_suffix("\n\ndata: [DONE]\n\n")
+                .unwrap();
+            let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+            assert!(frame["encrypted_abort"].is_string());
+            assert!(frame.get("error").is_none());
+        }
+    }
+
+    #[test]
     fn test_assembler_mirrors_sglang_reasoning_tokens() {
         // Non-streaming requests are streamed internally and reassembled; the
         // final SGLang usage chunk must come out with both fields.
@@ -6475,6 +6564,72 @@ data: [DONE]
             msg["reasoning_content"],
             serde_json::Value::String("Step 1 Step 2".into())
         );
+    }
+
+    #[test]
+    fn python_object_tags_are_normalized_in_plain_and_validation_messages() {
+        let body = br#"{"message":"Read <Buffer object at 0x7f1234567890> and <Reader  at\t0xAB12> for <input>"}"#;
+        assert_eq!(
+            parse_upstream_error(body).unwrap().message,
+            "Read <object> and <object> for <input>"
+        );
+        let message = concat!(
+            "<p><Image object mode=RGB size=10x10 at 0x7f1234567890> ",
+            "and <function <lambda> at 0x7f1234567890></p>"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "<p><object> and <object></p>"
+        );
+        let multiline = "<Buffer object\n at 0x1>";
+        assert_eq!(sanitize_validation_errors(multiline), multiline);
+        let message = concat!(
+            "{'type': 'value_error', 'msg': 'Invalid <Reader at 0xABC>', 'input': 1}\n",
+            "Expected <Buffer at 0x123> [type=bytes_type, input_value=1, input_type=int]"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "  value_error: Invalid <object>\n  Expected <object> [type=bytes_type]"
+        );
+    }
+
+    #[test]
+    fn validation_input_is_stripped_before_object_normalization() {
+        let message = concat!(
+            "{'type': 'value_error', 'loc': ('field<',), 'msg': 'Invalid', ",
+            "'input': 'data at 0x1> trailing'}"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "  value_error: Invalid"
+        );
+    }
+
+    #[test]
+    fn normalized_messages_keep_upstream_status_mappings() {
+        for (message, status, expected) in [
+            (
+                "403, message='Forbidden', url='https://example.com/a'",
+                500,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "The request queue is full.",
+                503,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                "URL must be from one of the allowed domains",
+                500,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let info = UpstreamErrorInfo {
+                message: sanitize_validation_errors(&format!("{message} <Reader at 0xAB>")),
+                error_type: "unknown".into(),
+            };
+            assert_eq!(effective_error_status(status, Some(&info), true), expected);
+        }
     }
 
     #[test]
@@ -6882,202 +7037,5 @@ data: [DONE]
         let mut tool = SseParser::new();
         tool.process_chunk(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"f\"}}]}}]}\n\n");
         assert!(tool.seen_generation_output);
-    }
-
-    /// The engine's SSE headers only arrive once it has something to say, so
-    /// the admission clock has to start when the request goes out. Otherwise
-    /// the queueing and prefill wait — the thing the lane watches for — is
-    /// measured as a few milliseconds.
-    #[tokio::test]
-    async fn ttft_clock_starts_when_the_request_goes_out_not_when_headers_arrive() {
-        use axum::routing::post;
-
-        let delay = std::time::Duration::from_millis(300);
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            post(move || async move {
-                tokio::time::sleep(delay).await;
-                axum::response::Response::builder()
-                    .status(200)
-                    .header("content-type", "text/event-stream")
-                    .body(axum::body::Body::from("data: [DONE]\n\n"))
-                    .unwrap()
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let controller = Arc::new(crate::admission::AdmissionController::new(
-            Some(crate::admission::AdmissionConfig {
-                max_inflight: 4,
-                tier_borrowing: false,
-                long_max_inflight_per_host: 0,
-                long_reserved_inflight: 0,
-                start_inflight: 4,
-                ramp_step: 1,
-                ramp_interval: std::time::Duration::from_secs(60),
-                ttft_p95_max: Some(std::time::Duration::from_secs(30)),
-                backpressure_ttl: std::time::Duration::from_secs(10),
-                queue_saturated_at: 1,
-                retry_after: std::time::Duration::from_secs(2),
-            }),
-            1,
-            Arc::new(crate::engine_load::EngineLoad::disabled()),
-        ));
-        let pool = crate::backend_pool::BackendPool::new(vec![format!("http://{addr}")]);
-        let mut opts = test_proxy_opts();
-        opts.admission = controller.try_admit(&pool, None).unwrap();
-
-        let mut url = format!("http://{addr}/v1/chat/completions");
-        let response = send_upstream(
-            &reqwest::Client::new(),
-            &mut url,
-            Bytes::from_static(b"{}"),
-            &mut opts,
-            "streaming",
-        )
-        .await
-        .unwrap();
-        assert!(response.status().is_success());
-
-        let permit = opts.admission.as_ref().expect("admission is enabled");
-        let waited = permit
-            .dispatched_at()
-            .expect("the request was dispatched")
-            .elapsed();
-        assert!(
-            waited >= delay,
-            "the clock must already cover the engine's silence, got {waited:?}"
-        );
-        server.abort();
-    }
-
-    fn overload_controller() -> Arc<crate::admission::AdmissionController> {
-        Arc::new(crate::admission::AdmissionController::new(
-            Some(crate::admission::AdmissionConfig {
-                max_inflight: 8,
-                tier_borrowing: false,
-                long_max_inflight_per_host: 0,
-                long_reserved_inflight: 0,
-                start_inflight: 8,
-                ramp_step: 1,
-                ramp_interval: std::time::Duration::from_secs(60),
-                ttft_p95_max: None,
-                backpressure_ttl: std::time::Duration::from_secs(10),
-                queue_saturated_at: 1,
-                retry_after: std::time::Duration::from_secs(2),
-            }),
-            2,
-            Arc::new(crate::engine_load::EngineLoad::disabled()),
-        ))
-    }
-
-    /// What a CVM proxy that is full answers with, as the gateway parses it.
-    async fn overloaded_error_type() -> String {
-        use axum::response::IntoResponse;
-        let response = AppError::Overloaded {
-            reason: "budget",
-            retry_after_secs: 2,
-        }
-        .into_response();
-        assert_eq!(response.status(), 429);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        parse_upstream_error(&body).expect("parses").error_type
-    }
-
-    #[tokio::test]
-    async fn only_a_429_of_type_overloaded_sets_backpressure() {
-        let error_type = overloaded_error_type().await;
-        assert_eq!(error_type, "overloaded");
-        let pool =
-            crate::backend_pool::BackendPool::new(vec!["http://b0".into(), "http://b1".into()]);
-        for (status, error_type, saturated) in [
-            (Some(429), Some("overloaded"), true),
-            (Some(429), Some("rate_limited"), false),
-            (Some(429), Some("unknown"), false),
-            (Some(429), None, false),
-            (Some(503), Some("overloaded"), false),
-            (None, Some("overloaded"), false),
-            (None, None, false),
-        ] {
-            let controller = overload_controller();
-            let permit = controller.try_admit(&pool, None).unwrap().unwrap();
-            permit.attach_backend(1);
-            note_engine_error(
-                Some(&permit),
-                Some("The endpoint is at capacity. Please retry later."),
-                status,
-                error_type,
-            );
-            assert_eq!(
-                controller.backend_saturated(1),
-                saturated,
-                "{status:?} {error_type:?}"
-            );
-            assert!(!controller.backend_saturated(0));
-        }
-    }
-
-    #[test]
-    fn selection_steers_around_a_backpressured_host_while_others_have_room() {
-        let pool =
-            crate::backend_pool::BackendPool::new(vec!["http://b0".into(), "http://b1".into()]);
-        let controller = overload_controller();
-        let held = controller.try_admit(&pool, None).unwrap().unwrap();
-        held.attach_backend(1);
-        note_engine_error(Some(&held), None, Some(429), Some("overloaded"));
-        // Host 0 is busier, host 1 is backpressured: the one with room wins.
-        pool.backends()[0]
-            .lane_conns
-            .store(3, std::sync::atomic::Ordering::Relaxed);
-        pool.backends()[0]
-            .active_conns
-            .store(3, std::sync::atomic::Ordering::Relaxed);
-        let permit = controller.try_admit(&pool, None).unwrap().unwrap();
-        let avoid = |index: usize| permit.backend_saturated(index);
-        let engine = |_: usize| None;
-        let policy = crate::backend_pool::Policy {
-            max_conns: Some(4),
-            max_conns_by_backend: None,
-            requested_tier: None,
-            avoid: &avoid,
-            engine: &engine,
-            tier: None,
-            hold_pin_at_limit: false,
-        };
-        let picked = pool
-            .select_with_preference_bounded(None, 0, &policy)
-            .expect("a host has room");
-        assert_eq!(picked.index, 0);
-        drop(picked);
-        // Bounded placement skips an avoided host outright: with host 0 full
-        // too there is no pick (the caller answers with a host-share refusal).
-        pool.backends()[0]
-            .lane_conns
-            .store(4, std::sync::atomic::Ordering::Relaxed);
-        assert!(pool
-            .select_with_preference_bounded(None, 0, &policy)
-            .is_none());
-    }
-
-    #[test]
-    fn provider_tee_text_is_model_request_sha_response_sha() {
-        let request = b"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
-        let response = b"{\"id\":\"chatcmpl-1\"}";
-        let req = hex::encode(Sha256::digest(request));
-        let resp = hex::encode(Sha256::digest(response));
-        let text = provider_tee_signed_text("orbio/deepseek-v4.1-flash-uncensored", &req, &resp);
-        assert_eq!(
-            text,
-            format!("orbio/deepseek-v4.1-flash-uncensored:{req}:{resp}")
-        );
-        assert_eq!(req.len(), 64);
-        assert_eq!(resp.len(), 64);
-        assert!(!text.contains("hi"));
     }
 }
