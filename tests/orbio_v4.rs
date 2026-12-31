@@ -485,11 +485,14 @@ async fn v4_text_completions_are_guarded_the_same_way() {
     let error: Value = serde_json::from_slice(&response).unwrap();
     assert_eq!(error["error"]["param"], "X-Orbio-Max-Tokens");
 
-    // More than one choice, or over the header: refused after decryption.
+    // More than one choice or prompt, or over the header: refused after
+    // decryption.
     for (i, (field, value)) in [
         ("best_of", json!(4)),
         ("n", json!(2)),
         ("max_tokens", json!(17)),
+        ("prompt", json!(["one", "two"])),
+        ("prompt", json!([[1, 2], [3, 4]])),
     ]
     .into_iter()
     .enumerate()

@@ -8,7 +8,10 @@
 //! - [`check_header`], before decryption: the header must be one positive
 //!   decimal integer.
 //! - [`apply`], on the decrypted inner JSON and before anything is
-//!   dispatched: `n` and `best_of` are absent, `null` or `1`;
+//!   dispatched: `n` and `best_of` are absent, `null` or `1`; a text
+//!   completion has one prompt (a string, one list of token ids, or a list
+//!   holding one of those) and no `prompt_embeds`, because the engine
+//!   answers every prompt of a batch;
 //!   `max_completion_tokens` and `max_tokens`, when present, are positive
 //!   integers no larger than the header; `max_tokens` is set when it is
 //!   absent (to `max_completion_tokens` when that is present, else to the
@@ -87,6 +90,22 @@ pub fn check_header(
     Ok(())
 }
 
+/// True unless `prompt` is a batch: absent, a string, one list of token ids,
+/// or a list holding exactly one string or one list of token ids.
+fn single_prompt(prompt: Option<&Value>) -> bool {
+    let token_ids = |items: &[Value]| items.iter().all(Value::is_number);
+    match prompt {
+        None | Some(Value::Null) | Some(Value::String(_)) => true,
+        Some(Value::Array(items)) if token_ids(items) => true,
+        Some(Value::Array(items)) => match items.as_slice() {
+            [Value::String(_)] => true,
+            [Value::Array(ids)] => token_ids(ids),
+            _ => false,
+        },
+        Some(_) => true,
+    }
+}
+
 /// After decryption, before dispatch: bound the inner request of a guarded
 /// v4 completion. A request the guard does not apply to is untouched.
 pub fn apply(
@@ -116,6 +135,18 @@ pub fn apply(
         }
     }
 
+    if !single_prompt(body.get("prompt")) {
+        return Err(param_error(
+            "prompt",
+            "Only one prompt is supported on an E2EE v4 request",
+        ));
+    }
+    if body.contains_key("prompt_embeds") {
+        return Err(param_error(
+            "prompt_embeds",
+            "prompt_embeds is not supported on an E2EE v4 request",
+        ));
+    }
     if crate::agent_loop::is_web_context_search_request(request) {
         return Err(param_error(
             "tools",
@@ -344,6 +375,35 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_of_prompts_is_refused_because_each_gets_its_own_answer() {
+        for single in [
+            json!("hi"),
+            json!([1, 2, 3]),
+            json!([]),
+            json!(["hi"]),
+            json!([[1, 2]]),
+        ] {
+            let body = guarded_body(json!({"prompt": single.clone()}), "8").unwrap();
+            assert_eq!(body["max_tokens"], 8, "{single}");
+        }
+        for batch in [
+            json!(["a", "b"]),
+            json!([[1], [2]]),
+            json!(["a", [1]]),
+            json!([["a"]]),
+            json!([[1, "2"]]),
+            json!([1, "a"]),
+        ] {
+            let err = guarded_body(json!({"prompt": batch.clone()}), "8").unwrap_err();
+            assert_eq!(param(err), "prompt", "{batch}");
+        }
+        let err = guarded_body(json!({"prompt_embeds": ["e30="]}), "8").unwrap_err();
+        assert_eq!(param(err), "prompt_embeds");
+        let err = guarded_body(json!({"prompt": "hi", "prompt_embeds": "e30="}), "8").unwrap_err();
+        assert_eq!(param(err), "prompt_embeds");
+    }
+
+    #[test]
     fn inner_errors_do_not_echo_values() {
         let err = guarded_body(json!({"max_tokens": 987654}), "64").unwrap_err();
         let AppError::InvalidParam { message, .. } = err else {
@@ -362,7 +422,7 @@ mod tests {
 
     #[test]
     fn v3_plaintext_and_disabled_requests_are_untouched() {
-        let original = json!({"n": 4, "best_of": 3, "max_tokens": 100000});
+        let original = json!({"n": 4, "best_of": 3, "max_tokens": 100000, "prompt": ["a", "b"]});
         // Not v4 (v1-v3 or plaintext): nothing is checked or added, even
         // without the header.
         let mut body = original.clone();
